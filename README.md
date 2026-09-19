@@ -188,6 +188,15 @@ Notable choices, all commented in-file:
 
 ## Observability
 
+**Logs**: JSON on stdout by default, one object per line — the shape a
+container log pipeline (Fluent Bit, Loki, CloudWatch, ...) expects.
+Every line logged while a `tracing::instrument`ed span is entered
+carries that span's fields automatically — e.g. every line inside
+`process_leased_run` includes that run's `run_id`/`script_id`, no
+per-callsite plumbing. Set `LOG_FORMAT=text` for a human-readable
+console during local dev instead. `RUST_LOG` controls verbosity as
+before (unchanged by this feature).
+
 **Metrics** (`crates/server/src/telemetry.rs`): `GET /metrics` always
 exists and always works, no configuration needed — the `metrics` crate's
 process-global recorder is installed at startup and rendered as
