@@ -67,14 +67,25 @@ pub struct Supervisor {
     config: SupervisorConfig,
     idle: Mutex<Vec<Worker>>,
     spawned: AtomicU64,
+    /// Bounds concurrent `run()` calls to `config.pool_size` — without
+    /// this, nothing stops `take_or_spawn_worker` from spawning an
+    /// unbounded number of worker processes if more runs arrive
+    /// concurrently than there are idle workers (which is now the normal
+    /// case: `dispatcher_tick` runs a whole leased batch concurrently).
+    /// `pool_size` used to be present in config but never actually
+    /// referenced anywhere — caught while adding the batch concurrency
+    /// this exists to bound in the first place.
+    slots: tokio::sync::Semaphore,
 }
 
 impl Supervisor {
     pub fn new(config: SupervisorConfig) -> Arc<Self> {
+        let slots = tokio::sync::Semaphore::new(config.pool_size);
         Arc::new(Supervisor {
             config,
             idle: Mutex::new(Vec::new()),
             spawned: AtomicU64::new(0),
+            slots,
         })
     }
 
@@ -172,6 +183,15 @@ impl Supervisor {
             payload,
             limits,
         } = req;
+        // Held for the whole call (including the watchdog wait below) so
+        // at most `pool_size` runs are ever mid-flight at once — this is
+        // what actually turns `pool_size` into an enforced cap rather
+        // than a number nothing looks at.
+        let _permit = self
+            .slots
+            .acquire()
+            .await
+            .expect("semaphore is never closed");
         let mut worker = self.take_or_spawn_worker().await?;
 
         worker_ipc::send(

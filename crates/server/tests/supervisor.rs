@@ -314,3 +314,59 @@ async fn watchdog_kills_a_worker_stuck_in_a_host_call() {
         RunOutcome::Failed { error } => panic!("pool should have recovered, got: {error}"),
     }
 }
+
+#[tokio::test]
+async fn pool_size_bounds_concurrent_worker_spawning() {
+    // Regression test: pool_size used to be stored in SupervisorConfig
+    // and never actually referenced anywhere, so nothing stopped
+    // take_or_spawn_worker from spawning one process per concurrent
+    // caller. Fire more concurrent run() calls than the pool allows and
+    // confirm the number of *processes ever spawned* stays at the cap —
+    // the extras must wait for a slot to free up, not get their own
+    // worker.
+    let store = store().await;
+    let compiler = Compiler::new(runner_bin_path(), true);
+    let broker = Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default());
+    let sup = Supervisor::new(SupervisorConfig {
+        runner_bin: runner_bin_path(),
+        insecure_dev: true,
+        pool_size: 2,
+        watchdog_grace: Duration::from_secs(2),
+    });
+    let script_id = fresh_script(&store).await;
+    let bytecode = compiler.compile("return 1").await.unwrap();
+
+    let futures = (0..5).map(|_| {
+        let broker = broker.clone();
+        let bytecode = bytecode.clone();
+        let sup = sup.clone();
+        async move {
+            sup.run(
+                RunRequest {
+                    run_id: Uuid::new_v4(),
+                    script_id,
+                    bytecode,
+                    payload: b"null".to_vec(),
+                    limits: RunLimits::default(),
+                },
+                NullObserver,
+                move |sid, req| {
+                    let broker = broker.clone();
+                    async move { broker.handle(sid, req).await }
+                },
+            )
+            .await
+        }
+    });
+
+    let results = futures::future::join_all(futures).await;
+    for r in results {
+        let (outcome, _) = r.unwrap();
+        assert!(matches!(outcome, RunOutcome::Succeeded { .. }));
+    }
+    assert!(
+        sup.workers_spawned() <= 2,
+        "pool_size=2 must cap concurrent worker processes, spawned {}",
+        sup.workers_spawned()
+    );
+}

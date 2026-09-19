@@ -298,6 +298,68 @@ async fn dispatcher_runs_a_leased_run_to_completion() {
 }
 
 #[tokio::test]
+async fn dispatcher_tick_actually_runs_a_batch_concurrently() {
+    // Regression test for a real bug: dispatcher_tick used to process a
+    // leased batch with a sequential `for run in runs { ...await... }`
+    // loop, so only one pooled worker was ever busy at a time no matter
+    // how big the pool was. The signal that distinguishes "processed
+    // concurrently" from "processed sequentially with worker reuse": if
+    // run 1 finishes and returns its worker to the idle pool *before* run
+    // 2 starts (sequential), run 2 reuses that same worker and
+    // Supervisor::workers_spawned() stays at 1 even for a batch of many
+    // runs. If they're genuinely concurrent, multiple workers have to be
+    // spawned near-simultaneously since none are idle yet.
+    let store = store().await;
+    let sup = Supervisor::new(SupervisorConfig {
+        runner_bin: runner_bin_path(),
+        insecure_dev: true,
+        pool_size: 3,
+        watchdog_grace: Duration::from_secs(2),
+    });
+    let broker = Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default());
+
+    let mut run_ids = Vec::new();
+    for _ in 0..3 {
+        let script_id = fresh_script_with_source(&store, "return 1").await;
+        let script = store.get_script(script_id).await.unwrap();
+        let run_id = store
+            .insert_pending_run(
+                script.tenant_id,
+                script_id,
+                script.active_version_id.unwrap(),
+                None,
+                None,
+                serde_json::json!({}),
+                &format!("concurrent-{}", Uuid::new_v4()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        run_ids.push(run_id);
+    }
+
+    // >= not ==: lease_pending_runs is deliberately global (see the
+    // module doc), so leftover pending rows from other tests sharing this
+    // dev database can also get swept up in the same tick.
+    let n = dispatcher_tick(&store, &sup, &broker, &cfg("node-a"))
+        .await
+        .unwrap();
+    assert!(n >= 3);
+
+    for run_id in run_ids {
+        assert_eq!(
+            store.get_run(run_id).await.unwrap().status,
+            RunStatus::Succeeded
+        );
+    }
+    assert!(
+        sup.workers_spawned() >= 2,
+        "expected concurrent dispatch to spawn multiple workers for one batch, spawned {}",
+        sup.workers_spawned()
+    );
+}
+
+#[tokio::test]
 async fn dispatcher_records_a_script_failure_not_a_crash() {
     let store = store().await;
     let script_id = fresh_script_with_source(&store, "error('boom')").await;

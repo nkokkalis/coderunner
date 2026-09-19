@@ -190,9 +190,14 @@ pub async fn run_materializer_loop(
 }
 
 /// One dispatcher pass: lease due `pending` runs for this node and run
-/// each to completion (sequentially within this call — concurrency comes
-/// from running this loop, or several of it, across nodes/tasks; see
-/// `main.rs` for how many dispatcher tasks a node actually runs).
+/// them *concurrently* — up to the whole leased batch at once, bounded by
+/// `lease_pending_runs`'s own limit (`dispatcher_batch`, set to
+/// `pool_size` by default in `main.rs`). Each leased run occupies exactly
+/// one pooled worker (`Supervisor::run` blocks on the idle-pool mutex if
+/// none is free), so running the batch concurrently is what actually
+/// uses the pool — a `for` loop with `.await` inside it here would leave
+/// every worker but one sitting idle regardless of pool size, which is
+/// exactly the bug an earlier version of this function had.
 pub async fn dispatcher_tick(
     store: &PgStore,
     supervisor: &Arc<Supervisor>,
@@ -204,108 +209,127 @@ pub async fn dispatcher_tick(
         .await?;
     let n = runs.len();
 
-    for run in runs {
-        let Ok(version) = store.get_script_version(run.script_version_id).await else {
-            store
-                .finish_run(
-                    run.id,
-                    RunStatus::Failed,
-                    None,
-                    None,
-                    None,
-                    Some("script version not found"),
-                )
-                .await?;
-            continue;
-        };
-        let Ok(script) = store.get_script(run.script_id).await else {
-            store
-                .finish_run(
-                    run.id,
-                    RunStatus::Failed,
-                    None,
-                    None,
-                    None,
-                    Some("script not found"),
-                )
-                .await?;
-            continue;
-        };
+    let results = futures::future::join_all(
+        runs.into_iter()
+            .map(|run| process_leased_run(store, supervisor, broker, run)),
+    )
+    .await;
 
-        store.mark_run_started(run.id).await?;
+    // Every run's own failure (script missing, execution error, DB error
+    // while recording the outcome) is already persisted onto that run's
+    // row inside process_leased_run — nothing here needs it to decide
+    // whether to keep going. Surface the first infrastructure-level error
+    // (if any) to the caller for logging, but don't let one run's DB
+    // hiccup swallow the fact that N-1 others succeeded, the way
+    // propagating on the first `?` in a sequential loop would have.
+    if let Some(Err(e)) = results.into_iter().find(|r| r.is_err()) {
+        return Err(e);
+    }
+    Ok(n)
+}
 
-        let limits = coderunner_core::RunLimits {
-            timeout_ms: script.timeout_ms as u64,
-            memory_bytes: script.memory_bytes as usize,
-            ..Default::default()
-        };
-        let payload = serde_json::to_vec(&run.payload).unwrap_or_default();
-        let observer = StoringObserver {
-            store: store.clone(),
-            run_id: run.id,
-        };
-        let broker = broker.clone();
-
-        let outcome_result = supervisor
-            .run(
-                RunRequest {
-                    run_id: run.id,
-                    script_id: run.script_id,
-                    bytecode: version.bytecode,
-                    payload,
-                    limits,
-                },
-                observer,
-                move |sid, req| {
-                    let broker = broker.clone();
-                    async move { broker.handle(sid, req).await }
-                },
+async fn process_leased_run(
+    store: &PgStore,
+    supervisor: &Arc<Supervisor>,
+    broker: &Broker,
+    run: coderunner_core::Run,
+) -> Result<(), StoreError> {
+    let Ok(version) = store.get_script_version(run.script_version_id).await else {
+        return store
+            .finish_run(
+                run.id,
+                RunStatus::Failed,
+                None,
+                None,
+                None,
+                Some("script version not found"),
             )
             .await;
+    };
+    let Ok(script) = store.get_script(run.script_id).await else {
+        return store
+            .finish_run(
+                run.id,
+                RunStatus::Failed,
+                None,
+                None,
+                None,
+                Some("script not found"),
+            )
+            .await;
+    };
 
-        match outcome_result {
-            Ok((coderunner_proto::RunOutcome::Succeeded { result }, stats)) => {
-                let result_json: serde_json::Value =
-                    serde_json::from_slice(&result).unwrap_or(serde_json::Value::Null);
-                store
-                    .finish_run(
-                        run.id,
-                        RunStatus::Succeeded,
-                        Some(stats.duration_ms as i64),
-                        Some(stats.mem_peak_bytes as i64),
-                        Some(result_json),
-                        None,
-                    )
-                    .await?;
-            }
-            Ok((coderunner_proto::RunOutcome::Failed { error }, stats)) => {
-                store
-                    .finish_run(
-                        run.id,
-                        RunStatus::Failed,
-                        Some(stats.duration_ms as i64),
-                        Some(stats.mem_peak_bytes as i64),
-                        None,
-                        Some(&error),
-                    )
-                    .await?;
-            }
-            Err(e) => {
-                store
-                    .finish_run(
-                        run.id,
-                        RunStatus::Failed,
-                        None,
-                        None,
-                        None,
-                        Some(&e.to_string()),
-                    )
-                    .await?;
-            }
+    store.mark_run_started(run.id).await?;
+
+    let limits = coderunner_core::RunLimits {
+        timeout_ms: script.timeout_ms as u64,
+        memory_bytes: script.memory_bytes as usize,
+        ..Default::default()
+    };
+    let payload = serde_json::to_vec(&run.payload).unwrap_or_default();
+    let observer = StoringObserver {
+        store: store.clone(),
+        run_id: run.id,
+    };
+    let broker = broker.clone();
+
+    let outcome_result = supervisor
+        .run(
+            RunRequest {
+                run_id: run.id,
+                script_id: run.script_id,
+                bytecode: version.bytecode,
+                payload,
+                limits,
+            },
+            observer,
+            move |sid, req| {
+                let broker = broker.clone();
+                async move { broker.handle(sid, req).await }
+            },
+        )
+        .await;
+
+    match outcome_result {
+        Ok((coderunner_proto::RunOutcome::Succeeded { result }, stats)) => {
+            let result_json: serde_json::Value =
+                serde_json::from_slice(&result).unwrap_or(serde_json::Value::Null);
+            store
+                .finish_run(
+                    run.id,
+                    RunStatus::Succeeded,
+                    Some(stats.duration_ms as i64),
+                    Some(stats.mem_peak_bytes as i64),
+                    Some(result_json),
+                    None,
+                )
+                .await
+        }
+        Ok((coderunner_proto::RunOutcome::Failed { error }, stats)) => {
+            store
+                .finish_run(
+                    run.id,
+                    RunStatus::Failed,
+                    Some(stats.duration_ms as i64),
+                    Some(stats.mem_peak_bytes as i64),
+                    None,
+                    Some(&error),
+                )
+                .await
+        }
+        Err(e) => {
+            store
+                .finish_run(
+                    run.id,
+                    RunStatus::Failed,
+                    None,
+                    None,
+                    None,
+                    Some(&e.to_string()),
+                )
+                .await
         }
     }
-
-    Ok(n)
 }
 
 pub async fn run_dispatcher_loop(
