@@ -4,8 +4,38 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "coderunner_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "coderunner-server"
 path = "src/main.rs"
 
 [dependencies]
+coderunner-core.workspace = true
+coderunner-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+bytes.workspace = true
+
+sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "json"] }
+axum = "0.7"
+tower-http = { version = "0.6", features = ["trace"] }
+postcard.workspace = true
+nix = { version = "0.29", features = ["process", "resource", "signal", "socket", "net"] }
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+sha2 = "0.10"
+hex = "0.4"
+
+[dev-dependencies]

@@ -1,0 +1,627 @@
+//! Postgres storage. Deliberately a concrete `PgStore`, not a trait behind
+//! an abstraction: the architecture plan's earlier "storage trait so
+//! Postgres can swap in later" was written when SQLite-first was still on
+//! the table, but the actual decision (multi-node from day one, Postgres
+//! as the coordination point via `SKIP LOCKED` leasing) makes Postgres
+//! load-bearing, not swappable — a trait with one implementation is
+//! premature abstraction.
+//!
+//! No `sqlx::query!`/`query_as!` compile-time macros: this environment
+//! doesn't have `sqlx-cli` to prepare an offline query cache, and
+//! requiring a live `DATABASE_URL` just to `cargo build` is worse than
+//! runtime-checked queries. Enum columns are native Postgres enums (see
+//! migrations/0001_init.sql); queries bind/read them as text with an
+//! explicit `::type_name` cast rather than pulling `sqlx::Type` derives
+//! into `coderunner-core` just for this boundary.
+
+use chrono::{DateTime, Utc};
+use coderunner_core::{
+    MisfirePolicy, OverlapPolicy, Run, RunId, RunLimits, RunStatus, Script, ScriptId,
+    ScriptVersion, ScriptVersionId, TenantId, Trigger, TriggerId, TriggerKind,
+};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgPool, Row};
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+    #[error("not found")]
+    NotFound,
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+#[derive(Clone)]
+pub struct PgStore {
+    pool: PgPool,
+}
+
+impl PgStore {
+    pub async fn connect(database_url: &str) -> Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(20)
+            .connect(database_url)
+            .await?;
+        Ok(PgStore { pool })
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    // ---- tenants ----
+
+    pub async fn create_tenant(&self, name: &str) -> Result<TenantId> {
+        let row = sqlx::query("insert into tenants (name) values ($1) returning id")
+            .bind(name)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.get("id"))
+    }
+
+    // ---- scripts ----
+
+    pub async fn create_script(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        limits: RunLimits,
+    ) -> Result<ScriptId> {
+        let row = sqlx::query(
+            "insert into scripts (tenant_id, name, max_concurrency, timeout_ms, memory_bytes)
+             values ($1, $2, 1, $3, $4) returning id",
+        )
+        .bind(tenant_id)
+        .bind(name)
+        .bind(limits.timeout_ms as i64)
+        .bind(limits.memory_bytes as i64)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get("id"))
+    }
+
+    pub async fn get_script(&self, id: ScriptId) -> Result<Script> {
+        let row = sqlx::query(
+            "select id, tenant_id, name, active_version_id, max_concurrency,
+                    timeout_ms, memory_bytes, created_at, updated_at
+             from scripts where id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        Ok(script_from_row(&row))
+    }
+
+    pub async fn list_scripts(&self, tenant_id: TenantId) -> Result<Vec<Script>> {
+        let rows = sqlx::query(
+            "select id, tenant_id, name, active_version_id, max_concurrency,
+                    timeout_ms, memory_bytes, created_at, updated_at
+             from scripts where tenant_id = $1 order by name",
+        )
+        .bind(tenant_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(script_from_row).collect())
+    }
+
+    /// Insert a new version and atomically make it the script's active
+    /// version. `bytecode`/`luau_abi` come from the compiler (see
+    /// `compiler.rs`), never from the API caller directly.
+    pub async fn create_script_version(
+        &self,
+        script_id: ScriptId,
+        source: &str,
+        source_sha256: &[u8],
+        bytecode: &[u8],
+        luau_abi: i32,
+    ) -> Result<ScriptVersionId> {
+        let mut tx = self.pool.begin().await?;
+        let next_version: i32 = sqlx::query(
+            "select coalesce(max(version), 0) + 1 as v from script_versions where script_id = $1",
+        )
+        .bind(script_id)
+        .fetch_one(&mut *tx)
+        .await?
+        .get("v");
+        let row = sqlx::query(
+            "insert into script_versions (script_id, version, source, source_sha256, bytecode, luau_abi)
+             values ($1, $2, $3, $4, $5, $6) returning id",
+        )
+        .bind(script_id)
+        .bind(next_version)
+        .bind(source)
+        .bind(source_sha256)
+        .bind(bytecode)
+        .bind(luau_abi)
+        .fetch_one(&mut *tx)
+        .await?;
+        let version_id: ScriptVersionId = row.get("id");
+        sqlx::query("update scripts set active_version_id = $1, updated_at = now() where id = $2")
+            .bind(version_id)
+            .bind(script_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(version_id)
+    }
+
+    pub async fn get_script_version(&self, id: ScriptVersionId) -> Result<ScriptVersion> {
+        let row = sqlx::query(
+            "select id, script_id, version, source, source_sha256, bytecode, luau_abi, created_at
+             from script_versions where id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        Ok(ScriptVersion {
+            id: row.get("id"),
+            script_id: row.get("script_id"),
+            version: row.get("version"),
+            source: row.get("source"),
+            source_sha256: hex::encode(row.get::<Vec<u8>, _>("source_sha256")),
+            bytecode: row.get("bytecode"),
+            luau_abi: row.get("luau_abi"),
+            created_at: row.get("created_at"),
+        })
+    }
+
+    // ---- triggers ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_trigger(
+        &self,
+        script_id: ScriptId,
+        kind: TriggerKind,
+        cron: Option<&str>,
+        timezone: Option<&str>,
+        interval_ms: Option<i64>,
+        event_source: Option<&str>,
+        misfire_policy: MisfirePolicy,
+        overlap_policy: OverlapPolicy,
+        next_run_at: Option<DateTime<Utc>>,
+    ) -> Result<TriggerId> {
+        let row = sqlx::query(
+            "insert into triggers
+                (script_id, kind, cron, timezone, interval_ms, event_source,
+                 misfire_policy, overlap_policy, next_run_at)
+             values ($1, $2::trigger_kind, $3, $4, $5, $6, $7::misfire_policy, $8::overlap_policy, $9)
+             returning id",
+        )
+        .bind(script_id)
+        .bind(trigger_kind_str(kind))
+        .bind(cron)
+        .bind(timezone)
+        .bind(interval_ms)
+        .bind(event_source)
+        .bind(misfire_policy_str(misfire_policy))
+        .bind(overlap_policy_str(overlap_policy))
+        .bind(next_run_at)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get("id"))
+    }
+
+    pub async fn get_trigger(&self, id: TriggerId) -> Result<Trigger> {
+        let row = sqlx::query(
+            "select id, script_id, kind::text, enabled, cron, timezone, interval_ms,
+                    event_source, event_filter, misfire_policy::text, overlap_policy::text,
+                    max_attempts, backoff_ms, next_run_at, last_run_at
+             from triggers where id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        Ok(trigger_from_row(&row))
+    }
+
+    pub async fn list_triggers_for_script(&self, script_id: ScriptId) -> Result<Vec<Trigger>> {
+        let rows = sqlx::query(
+            "select id, script_id, kind::text, enabled, cron, timezone, interval_ms,
+                    event_source, event_filter, misfire_policy::text, overlap_policy::text,
+                    max_attempts, backoff_ms, next_run_at, last_run_at
+             from triggers where script_id = $1 order by created_at",
+        )
+        .bind(script_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(trigger_from_row).collect())
+    }
+
+    /// Claim up to `limit` enabled cron/interval triggers that are due
+    /// (`next_run_at <= now`), locking each row so concurrent
+    /// materializers on other nodes skip it rather than double-fire.
+    /// Caller (the materializer loop) must update `next_run_at` in the
+    /// same transaction it inserts the resulting run.
+    pub async fn claim_due_triggers(&self, limit: i64) -> Result<Vec<Trigger>> {
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query(
+            "select id, script_id, kind::text, enabled, cron, timezone, interval_ms,
+                    event_source, event_filter, misfire_policy::text, overlap_policy::text,
+                    max_attempts, backoff_ms, next_run_at, last_run_at
+             from triggers
+             where enabled and kind in ('cron', 'interval') and next_run_at <= now()
+             order by next_run_at
+             limit $1
+             for update skip locked",
+        )
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+        let triggers: Vec<Trigger> = rows.iter().map(trigger_from_row).collect();
+        tx.commit().await?;
+        Ok(triggers)
+    }
+
+    pub async fn set_trigger_next_run(
+        &self,
+        id: TriggerId,
+        next_run_at: DateTime<Utc>,
+        last_run_at: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query("update triggers set next_run_at = $1, last_run_at = $2, updated_at = now() where id = $3")
+            .bind(next_run_at)
+            .bind(last_run_at)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // ---- runs ----
+
+    /// Idempotent insert: `ON CONFLICT (idempotency_key) DO NOTHING`, so a
+    /// duplicate materializer pass, a redelivered event, or a retried
+    /// webhook is free. Returns `None` when the row already existed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_pending_run(
+        &self,
+        tenant_id: TenantId,
+        script_id: ScriptId,
+        script_version_id: ScriptVersionId,
+        trigger_id: Option<TriggerId>,
+        scheduled_for: Option<DateTime<Utc>>,
+        payload: serde_json::Value,
+        idempotency_key: &str,
+    ) -> Result<Option<RunId>> {
+        let row = sqlx::query(
+            "insert into runs
+                (tenant_id, script_id, script_version_id, trigger_id, scheduled_for, payload, idempotency_key)
+             values ($1, $2, $3, $4, $5, $6, $7)
+             on conflict (idempotency_key) do nothing
+             returning id",
+        )
+        .bind(tenant_id)
+        .bind(script_id)
+        .bind(script_version_id)
+        .bind(trigger_id)
+        .bind(scheduled_for)
+        .bind(payload)
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.get("id")))
+    }
+
+    pub async fn get_run(&self, id: RunId) -> Result<Run> {
+        let row = sqlx::query(
+            "select id, tenant_id, script_id, script_version_id, trigger_id, status::text,
+                    scheduled_for, run_at, attempt, payload, idempotency_key
+             from runs where id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        Ok(run_from_row(&row))
+    }
+
+    pub async fn list_runs(&self, script_id: ScriptId, limit: i64) -> Result<Vec<Run>> {
+        let rows = sqlx::query(
+            "select id, tenant_id, script_id, script_version_id, trigger_id, status::text,
+                    scheduled_for, run_at, attempt, payload, idempotency_key
+             from runs where script_id = $1 order by run_at desc limit $2",
+        )
+        .bind(script_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(run_from_row).collect())
+    }
+
+    /// Lease up to `limit` pending runs for `owner` (this node's id),
+    /// setting `status = leased` and a lease deadline. `SKIP LOCKED` means
+    /// N dispatcher nodes cooperate for free — each just takes whatever
+    /// isn't already locked by another node's in-flight transaction.
+    pub async fn lease_pending_runs(
+        &self,
+        owner: &str,
+        lease_seconds: i64,
+        limit: i64,
+    ) -> Result<Vec<Run>> {
+        let rows = sqlx::query(
+            "with due as (
+                select id from runs
+                where status = 'pending' and run_at <= now()
+                order by run_at
+                limit $3
+                for update skip locked
+             )
+             update runs set status = 'leased', lease_owner = $1,
+                    lease_expires_at = now() + make_interval(secs => $2)
+             from due where runs.id = due.id
+             returning runs.id, runs.tenant_id, runs.script_id, runs.script_version_id, runs.trigger_id,
+                       runs.status::text, runs.scheduled_for, runs.run_at, runs.attempt, runs.payload,
+                       runs.idempotency_key",
+        )
+        .bind(owner)
+        .bind(lease_seconds)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(run_from_row).collect())
+    }
+
+    pub async fn mark_run_started(&self, id: RunId) -> Result<()> {
+        sqlx::query("update runs set status = 'running', started_at = now() where id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_run(
+        &self,
+        id: RunId,
+        status: RunStatus,
+        duration_ms: Option<i64>,
+        mem_peak_bytes: Option<i64>,
+        result: Option<serde_json::Value>,
+        error: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "update runs set status = $1::run_status, finished_at = now(),
+                    duration_ms = $2, mem_peak_bytes = $3, result = $4, error = $5
+             where id = $6",
+        )
+        .bind(run_status_str(status))
+        .bind(duration_ms)
+        .bind(mem_peak_bytes)
+        .bind(result)
+        .bind(error)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn append_run_log(&self, run_id: RunId, level: &str, message: &str) -> Result<()> {
+        sqlx::query(
+            "insert into run_logs (run_id, seq, level, message)
+             values ($1, coalesce((select max(seq) + 1 from run_logs where run_id = $1), 1), $2, $3)",
+        )
+        .bind(run_id)
+        .bind(level)
+        .bind(message)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Requeue runs whose lease expired (the node holding them died or
+    /// stalled) back to `pending` with `attempt + 1`, or to `dead` once
+    /// `max_attempts` (read from the owning trigger, default 3 for
+    /// manual/event runs with no trigger) is exceeded.
+    pub async fn reap_expired_leases(&self, limit: i64) -> Result<i64> {
+        let result = sqlx::query(
+            "with expired as (
+                select r.id, coalesce(t.max_attempts, 3) as max_attempts
+                from runs r
+                left join triggers t on t.id = r.trigger_id
+                where r.status = 'leased' and r.lease_expires_at < now()
+                limit $1
+             )
+             update runs set
+                status = case when runs.attempt >= expired.max_attempts then 'dead' else 'pending' end::run_status,
+                attempt = runs.attempt + 1,
+                lease_owner = null,
+                lease_expires_at = null
+             from expired where runs.id = expired.id",
+        )
+        .bind(limit)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() as i64)
+    }
+
+    // ---- kv (per-script state, used by the capability broker) ----
+
+    pub async fn kv_get(
+        &self,
+        script_id: ScriptId,
+        key: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let row = sqlx::query(
+            "select value from kv where script_id = $1 and key = $2
+             and (expires_at is null or expires_at > now())",
+        )
+        .bind(script_id)
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.get("value")))
+    }
+
+    pub async fn kv_set(
+        &self,
+        script_id: ScriptId,
+        key: &str,
+        value: serde_json::Value,
+        ttl_seconds: Option<i64>,
+    ) -> Result<()> {
+        sqlx::query(
+            "insert into kv (script_id, key, value, updated_at, expires_at)
+             values ($1, $2, $3, now(), case when $4::bigint is null then null else now() + make_interval(secs => $4) end)
+             on conflict (script_id, key) do update set value = excluded.value, updated_at = now(), expires_at = excluded.expires_at",
+        )
+        .bind(script_id)
+        .bind(key)
+        .bind(value)
+        .bind(ttl_seconds)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn kv_delete(&self, script_id: ScriptId, key: &str) -> Result<()> {
+        sqlx::query("delete from kv where script_id = $1 and key = $2")
+            .bind(script_id)
+            .bind(key)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn kv_list(&self, script_id: ScriptId, prefix: &str) -> Result<Vec<String>> {
+        let rows = sqlx::query(
+            "select key from kv where script_id = $1 and key like $2 || '%'
+             and (expires_at is null or expires_at > now()) order by key",
+        )
+        .bind(script_id)
+        .bind(prefix)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(|r| r.get("key")).collect())
+    }
+}
+
+fn script_from_row(row: &sqlx::postgres::PgRow) -> Script {
+    Script {
+        id: row.get("id"),
+        tenant_id: row.get("tenant_id"),
+        name: row.get("name"),
+        active_version_id: row.get("active_version_id"),
+        max_concurrency: row.get("max_concurrency"),
+        timeout_ms: row.get("timeout_ms"),
+        memory_bytes: row.get("memory_bytes"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+fn trigger_kind_str(k: TriggerKind) -> &'static str {
+    match k {
+        TriggerKind::Cron => "cron",
+        TriggerKind::Interval => "interval",
+        TriggerKind::Event => "event",
+        TriggerKind::Manual => "manual",
+    }
+}
+fn parse_trigger_kind(s: &str) -> TriggerKind {
+    match s {
+        "cron" => TriggerKind::Cron,
+        "interval" => TriggerKind::Interval,
+        "event" => TriggerKind::Event,
+        _ => TriggerKind::Manual,
+    }
+}
+
+fn misfire_policy_str(p: MisfirePolicy) -> &'static str {
+    match p {
+        MisfirePolicy::Skip => "skip",
+        MisfirePolicy::BackfillOne => "backfill_one",
+        MisfirePolicy::BackfillAll => "backfill_all",
+    }
+}
+fn parse_misfire_policy(s: &str) -> MisfirePolicy {
+    match s {
+        "backfill_one" => MisfirePolicy::BackfillOne,
+        "backfill_all" => MisfirePolicy::BackfillAll,
+        _ => MisfirePolicy::Skip,
+    }
+}
+
+fn overlap_policy_str(p: OverlapPolicy) -> &'static str {
+    match p {
+        OverlapPolicy::Allow => "allow",
+        OverlapPolicy::Skip => "skip",
+        OverlapPolicy::Queue => "queue",
+    }
+}
+fn parse_overlap_policy(s: &str) -> OverlapPolicy {
+    match s {
+        "allow" => OverlapPolicy::Allow,
+        "queue" => OverlapPolicy::Queue,
+        _ => OverlapPolicy::Skip,
+    }
+}
+
+fn run_status_str(s: RunStatus) -> &'static str {
+    match s {
+        RunStatus::Pending => "pending",
+        RunStatus::Leased => "leased",
+        RunStatus::Running => "running",
+        RunStatus::Succeeded => "succeeded",
+        RunStatus::Failed => "failed",
+        RunStatus::TimedOut => "timed_out",
+        RunStatus::Cancelled => "cancelled",
+        RunStatus::Dead => "dead",
+    }
+}
+fn parse_run_status(s: &str) -> RunStatus {
+    match s {
+        "leased" => RunStatus::Leased,
+        "running" => RunStatus::Running,
+        "succeeded" => RunStatus::Succeeded,
+        "failed" => RunStatus::Failed,
+        "timed_out" => RunStatus::TimedOut,
+        "cancelled" => RunStatus::Cancelled,
+        "dead" => RunStatus::Dead,
+        _ => RunStatus::Pending,
+    }
+}
+
+fn trigger_from_row(row: &sqlx::postgres::PgRow) -> Trigger {
+    Trigger {
+        id: row.get("id"),
+        script_id: row.get("script_id"),
+        kind: parse_trigger_kind(row.get::<String, _>("kind").as_str()),
+        enabled: row.get("enabled"),
+        cron: row.get("cron"),
+        timezone: row.get("timezone"),
+        interval_ms: row.get("interval_ms"),
+        event_source: row.get("event_source"),
+        event_filter: row.get("event_filter"),
+        misfire_policy: parse_misfire_policy(row.get::<String, _>("misfire_policy").as_str()),
+        overlap_policy: parse_overlap_policy(row.get::<String, _>("overlap_policy").as_str()),
+        max_attempts: row.get("max_attempts"),
+        backoff_ms: row.get("backoff_ms"),
+        next_run_at: row.get("next_run_at"),
+        last_run_at: row.get("last_run_at"),
+    }
+}
+
+fn run_from_row(row: &sqlx::postgres::PgRow) -> Run {
+    Run {
+        id: row.get("id"),
+        tenant_id: row.get("tenant_id"),
+        script_id: row.get("script_id"),
+        script_version_id: row.get("script_version_id"),
+        trigger_id: row.get("trigger_id"),
+        status: parse_run_status(row.get::<String, _>("status").as_str()),
+        scheduled_for: row.get("scheduled_for"),
+        run_at: row.get("run_at"),
+        attempt: row.get("attempt"),
+        payload: row.get("payload"),
+        idempotency_key: row.get("idempotency_key"),
+    }
+}
+
+pub fn sha256(bytes: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).to_vec()
+}

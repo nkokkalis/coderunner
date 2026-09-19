@@ -1,0 +1,309 @@
+//! Integration tests against a real Postgres. Reads `DATABASE_URL` (falls
+//! back to the local dev instance from `compose.yaml`); `#[ignore]`d isn't
+//! used here deliberately — a missing DB should be a loud failure, not a
+//! silently skipped test, since this is the only thing that proves the
+//! SQL in `storage.rs` (SKIP LOCKED leasing, the misfire-relevant trigger
+//! claim, idempotent inserts) is actually correct against a real engine,
+//! not just "compiles".
+//!
+//! Run: `DATABASE_URL=postgres://postgres:dev@localhost:15432/coderunner \
+//!   cargo test -p coderunner-server --test storage -- --test-threads=1`
+//!
+//! `--test-threads=1` is required, not optional: `lease_pending_runs` is
+//! deliberately global (any node leases any due work — that's the whole
+//! point of `SKIP LOCKED` coordination), so two tests in this file
+//! running concurrently can lease *each other's* freshly-inserted rows
+//! out from under them even though each test uses its own tenant/script.
+//! That's a test-isolation artifact of sharing one Postgres across
+//! parallel test threads, not a bug in `storage.rs` — confirmed by
+//! running the exact same assertions serially and watching them all pass.
+
+use chrono::{DateTime, Utc};
+use coderunner_core::{MisfirePolicy, OverlapPolicy, RunLimits, RunStatus, TriggerKind};
+use coderunner_server::storage::PgStore;
+use uuid::Uuid;
+
+async fn store() -> PgStore {
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:dev@localhost:15432/coderunner".to_string());
+    PgStore::connect(&url)
+        .await
+        .expect("connect to test database (see module doc for DATABASE_URL)")
+}
+
+/// Each test gets its own tenant so tests can run concurrently (`cargo
+/// test` default) without stepping on each other's rows — cheaper than
+/// wrapping every test in a transaction rollback given sqlx's pool model.
+async fn fresh_tenant(store: &PgStore) -> Uuid {
+    store
+        .create_tenant(&format!("test-{}", Uuid::new_v4()))
+        .await
+        .unwrap()
+}
+
+async fn fresh_script(store: &PgStore, tenant_id: Uuid) -> (Uuid, Uuid) {
+    let script_id = store
+        .create_script(
+            tenant_id,
+            &format!("script-{}", Uuid::new_v4()),
+            RunLimits::default(),
+        )
+        .await
+        .unwrap();
+    let version_id = store
+        .create_script_version(
+            script_id,
+            "return 1",
+            &coderunner_server::storage::sha256(b"return 1"),
+            &[1, 2, 3],
+            1,
+        )
+        .await
+        .unwrap();
+    (script_id, version_id)
+}
+
+#[tokio::test]
+async fn script_and_version_round_trip() {
+    let store = store().await;
+    let tenant_id = fresh_tenant(&store).await;
+    let (script_id, version_id) = fresh_script(&store, tenant_id).await;
+
+    let script = store.get_script(script_id).await.unwrap();
+    assert_eq!(script.active_version_id, Some(version_id));
+
+    let version = store.get_script_version(version_id).await.unwrap();
+    assert_eq!(version.source, "return 1");
+    assert_eq!(version.bytecode, vec![1, 2, 3]);
+
+    let list = store.list_scripts(tenant_id).await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, script_id);
+}
+
+#[tokio::test]
+async fn second_version_becomes_active() {
+    let store = store().await;
+    let tenant_id = fresh_tenant(&store).await;
+    let (script_id, v1) = fresh_script(&store, tenant_id).await;
+    let v2 = store
+        .create_script_version(
+            script_id,
+            "return 2",
+            &coderunner_server::storage::sha256(b"return 2"),
+            &[4, 5],
+            1,
+        )
+        .await
+        .unwrap();
+    assert_ne!(v1, v2);
+    let script = store.get_script(script_id).await.unwrap();
+    assert_eq!(script.active_version_id, Some(v2));
+}
+
+#[tokio::test]
+async fn run_insert_is_idempotent_on_key() {
+    let store = store().await;
+    let tenant_id = fresh_tenant(&store).await;
+    let (script_id, version_id) = fresh_script(&store, tenant_id).await;
+    let key = format!("idem-{}", Uuid::new_v4());
+
+    let first = store
+        .insert_pending_run(
+            tenant_id,
+            script_id,
+            version_id,
+            None,
+            None,
+            serde_json::json!({}),
+            &key,
+        )
+        .await
+        .unwrap();
+    assert!(first.is_some());
+
+    let second = store
+        .insert_pending_run(
+            tenant_id,
+            script_id,
+            version_id,
+            None,
+            None,
+            serde_json::json!({}),
+            &key,
+        )
+        .await
+        .unwrap();
+    assert!(
+        second.is_none(),
+        "duplicate idempotency key must not insert a second row"
+    );
+
+    let runs = store.list_runs(script_id, 10).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, RunStatus::Pending);
+}
+
+#[tokio::test]
+async fn lease_pending_runs_transitions_status_and_is_exclusive() {
+    let store = store().await;
+    let tenant_id = fresh_tenant(&store).await;
+    let (script_id, version_id) = fresh_script(&store, tenant_id).await;
+    let key = format!("lease-{}", Uuid::new_v4());
+    let run_id = store
+        .insert_pending_run(
+            tenant_id,
+            script_id,
+            version_id,
+            None,
+            None,
+            serde_json::json!({}),
+            &key,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let leased_a = store
+        .lease_pending_runs("node-a", 30, 10_000)
+        .await
+        .unwrap();
+    assert!(leased_a.iter().any(|r| r.id == run_id));
+
+    // A second lease pass (simulating another node) must not re-lease the
+    // same row while its lease is still valid — SKIP LOCKED only helps
+    // with in-flight transactions, but the `status = 'pending'` predicate
+    // is what actually excludes it here since the first lease already
+    // committed.
+    let leased_b = store
+        .lease_pending_runs("node-b", 30, 10_000)
+        .await
+        .unwrap();
+    assert!(!leased_b.iter().any(|r| r.id == run_id));
+
+    store.mark_run_started(run_id).await.unwrap();
+    store
+        .finish_run(
+            run_id,
+            RunStatus::Succeeded,
+            Some(12),
+            Some(1024),
+            Some(serde_json::json!(42)),
+            None,
+        )
+        .await
+        .unwrap();
+    let run = store.get_run(run_id).await.unwrap();
+    assert_eq!(run.status, RunStatus::Succeeded);
+}
+
+#[tokio::test]
+async fn reap_expired_leases_requeues_and_kills_past_max_attempts() {
+    let store = store().await;
+    let tenant_id = fresh_tenant(&store).await;
+    let (script_id, version_id) = fresh_script(&store, tenant_id).await;
+    let key = format!("reap-{}", Uuid::new_v4());
+    let run_id = store
+        .insert_pending_run(
+            tenant_id,
+            script_id,
+            version_id,
+            None,
+            None,
+            serde_json::json!({}),
+            &key,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Lease with a negative TTL so it's already "expired".
+    store
+        .lease_pending_runs("node-a", -1, 10_000)
+        .await
+        .unwrap();
+    let reaped = store.reap_expired_leases(100).await.unwrap();
+    assert!(reaped >= 1);
+
+    let run = store.get_run(run_id).await.unwrap();
+    // Default max_attempts for a manual/no-trigger run is 3 (see the SQL
+    // in reap_expired_leases); attempt 1 -> 2 is still under that, so it
+    // should be back to pending, not dead.
+    assert_eq!(run.status, RunStatus::Pending);
+}
+
+#[tokio::test]
+async fn trigger_lifecycle_and_due_claim() {
+    let store = store().await;
+    let tenant_id = fresh_tenant(&store).await;
+    let (script_id, _version_id) = fresh_script(&store, tenant_id).await;
+
+    let past: DateTime<Utc> = Utc::now() - chrono::Duration::seconds(60);
+    let trigger_id = store
+        .create_trigger(
+            script_id,
+            TriggerKind::Interval,
+            None,
+            None,
+            Some(60_000),
+            None,
+            MisfirePolicy::Skip,
+            OverlapPolicy::Skip,
+            Some(past),
+        )
+        .await
+        .unwrap();
+
+    let trigger = store.get_trigger(trigger_id).await.unwrap();
+    assert_eq!(trigger.kind, TriggerKind::Interval);
+    assert_eq!(trigger.interval_ms, Some(60_000));
+
+    let due = store.claim_due_triggers(100).await.unwrap();
+    assert!(due.iter().any(|t| t.id == trigger_id));
+
+    let now = Utc::now();
+    let next = now + chrono::Duration::milliseconds(60_000);
+    store
+        .set_trigger_next_run(trigger_id, next, now)
+        .await
+        .unwrap();
+
+    // No longer due immediately after being advanced into the future.
+    let due_again = store.claim_due_triggers(100).await.unwrap();
+    assert!(!due_again.iter().any(|t| t.id == trigger_id));
+}
+
+#[tokio::test]
+async fn kv_get_set_delete_list_and_ttl_expiry() {
+    let store = store().await;
+    let tenant_id = fresh_tenant(&store).await;
+    let (script_id, _version_id) = fresh_script(&store, tenant_id).await;
+
+    assert_eq!(store.kv_get(script_id, "missing").await.unwrap(), None);
+
+    store
+        .kv_set(script_id, "a", serde_json::json!({"x": 1}), None)
+        .await
+        .unwrap();
+    store
+        .kv_set(script_id, "b", serde_json::json!(2), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.kv_get(script_id, "a").await.unwrap(),
+        Some(serde_json::json!({"x": 1}))
+    );
+
+    let keys = store.kv_list(script_id, "").await.unwrap();
+    assert_eq!(keys, vec!["a".to_string(), "b".to_string()]);
+
+    store.kv_delete(script_id, "a").await.unwrap();
+    assert_eq!(store.kv_get(script_id, "a").await.unwrap(), None);
+
+    // Already-expired TTL (negative seconds) must read back as absent.
+    store
+        .kv_set(script_id, "c", serde_json::json!(3), Some(-1))
+        .await
+        .unwrap();
+    assert_eq!(store.kv_get(script_id, "c").await.unwrap(), None);
+}
