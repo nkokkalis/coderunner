@@ -124,6 +124,18 @@ fn due_occurrences(
 /// occurrences to actually turn into runs per its misfire policy, and
 /// compute the trigger's next `next_run_at`. Always resumes normal cadence
 /// from `now` afterward — we never chase a backlog beyond `backfill_cap`.
+///
+/// Misfire policy only applies to a genuine *backlog* — two or more
+/// occurrences piled up (the materializer went down for a while, or a
+/// tick took longer than the cadence itself). A single due occurrence is
+/// just a trigger firing on its normal schedule (every tick is "due" by
+/// the time the materializer gets to it — that's what `next_run_at <=
+/// now` means) and must always fire, regardless of policy: a `Skip`
+/// trigger under healthy, on-time polling would otherwise never fire at
+/// all, since by definition its `next_run_at` is always <= `now` by the
+/// time anyone checks. Caught by an integration test where a trigger due
+/// a few seconds ago (normal case, not a backlog) produced zero runs
+/// under the default `Skip` policy.
 pub fn resolve_misfire(
     cadence: &Cadence,
     policy: MisfirePolicy,
@@ -131,10 +143,17 @@ pub fn resolve_misfire(
     now: DateTime<Utc>,
     backfill_cap: usize,
 ) -> Result<MisfireResolution, ScheduleError> {
-    let backfill = match policy {
-        MisfirePolicy::Skip => Vec::new(),
-        MisfirePolicy::BackfillOne => due_occurrences(cadence, next_run_at, now, 1)?,
-        MisfirePolicy::BackfillAll => due_occurrences(cadence, next_run_at, now, backfill_cap)?,
+    // +1 so we can tell "exactly one due" apart from "a real backlog"
+    // even when backfill_cap is small (e.g. 1).
+    let due = due_occurrences(cadence, next_run_at, now, backfill_cap.max(1) + 1)?;
+    let backfill = if due.len() <= 1 {
+        due
+    } else {
+        match policy {
+            MisfirePolicy::Skip => Vec::new(),
+            MisfirePolicy::BackfillOne => due.into_iter().take(1).collect(),
+            MisfirePolicy::BackfillAll => due.into_iter().take(backfill_cap).collect(),
+        }
     };
     let resumed_next = cadence.next_after(now)?;
     Ok(MisfireResolution {
@@ -230,6 +249,43 @@ mod tests {
         let second = c.next_after(first).unwrap();
         // Must advance by roughly a day, not fire twice for the ambiguous hour.
         assert!(second - first >= chrono::Duration::hours(23));
+    }
+
+    #[test]
+    fn single_on_time_occurrence_always_fires_even_under_skip() {
+        // This is the normal, healthy-polling case: next_run_at <= now by
+        // a few seconds because that's what "due" means, not because
+        // anything was missed. Regression test for a real bug: the first
+        // version of resolve_misfire treated every due trigger as having
+        // "missed" its occurrence, so a Skip-policy trigger (the default)
+        // would never fire at all under normal operation.
+        let c = Cadence::interval(60_000).unwrap();
+        let next_run_at = dt(2026, 1, 1, 0, 0, 0);
+        let now = next_run_at + chrono::Duration::seconds(5); // barely due, not a backlog
+        for policy in [
+            MisfirePolicy::Skip,
+            MisfirePolicy::BackfillOne,
+            MisfirePolicy::BackfillAll,
+        ] {
+            let r = resolve_misfire(&c, policy, next_run_at, now, 100).unwrap();
+            assert_eq!(
+                r.backfill,
+                vec![next_run_at],
+                "{policy:?} must still fire the single on-time occurrence"
+            );
+        }
+    }
+
+    #[test]
+    fn two_due_occurrences_is_already_a_backlog_for_skip() {
+        let c = Cadence::interval(60_000).unwrap();
+        let next_run_at = dt(2026, 1, 1, 0, 0, 0);
+        let now = dt(2026, 1, 1, 0, 1, 0); // exactly 2 due occurrences: :00 and :01
+        let r = resolve_misfire(&c, MisfirePolicy::Skip, next_run_at, now, 100).unwrap();
+        assert!(
+            r.backfill.is_empty(),
+            "2 due occurrences is a real backlog, Skip must drop both"
+        );
     }
 
     #[test]
