@@ -307,3 +307,43 @@ async fn kv_get_set_delete_list_and_ttl_expiry() {
         .unwrap();
     assert_eq!(store.kv_get(script_id, "c").await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn api_key_authenticates_to_the_right_tenant_and_rejects_garbage() {
+    let store = store().await;
+    let tenant_id = fresh_tenant(&store).await;
+
+    let (_id, raw_key) = store
+        .create_api_key(tenant_id, "test key", &["*".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(raw_key.len(), 64, "32 random bytes hex-encoded is 64 chars");
+
+    let authed = store.authenticate_api_key(&raw_key).await.unwrap();
+    assert_eq!(authed, Some(tenant_id));
+
+    let garbage = store.authenticate_api_key("not-a-real-key").await.unwrap();
+    assert_eq!(garbage, None);
+}
+
+#[tokio::test]
+async fn revoked_api_key_no_longer_authenticates() {
+    let store = store().await;
+    let tenant_id = fresh_tenant(&store).await;
+    let (id, raw_key) = store
+        .create_api_key(tenant_id, "test key", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        store.authenticate_api_key(&raw_key).await.unwrap(),
+        Some(tenant_id)
+    );
+
+    sqlx::query("update api_keys set revoked_at = now() where id = $1")
+        .bind(id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    assert_eq!(store.authenticate_api_key(&raw_key).await.unwrap(), None);
+}

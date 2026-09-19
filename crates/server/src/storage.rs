@@ -21,6 +21,7 @@ use coderunner_core::{
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
+use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -58,6 +59,44 @@ impl PgStore {
             .fetch_one(&self.pool)
             .await?;
         Ok(row.get("id"))
+    }
+
+    // ---- api keys ----
+
+    /// Creates a key and returns its id alongside the *raw* secret — the
+    /// only time it's ever available in cleartext. Only `key_sha256` is
+    /// persisted; there is no way to recover a lost key, only to revoke
+    /// and reissue.
+    pub async fn create_api_key(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        scopes: &[String],
+    ) -> Result<(Uuid, String)> {
+        let raw = generate_api_key();
+        let hash = sha256(raw.as_bytes());
+        let row = sqlx::query("insert into api_keys (tenant_id, name, key_sha256, scopes) values ($1, $2, $3, $4) returning id")
+            .bind(tenant_id)
+            .bind(name)
+            .bind(&hash)
+            .bind(scopes)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok((row.get("id"), raw))
+    }
+
+    /// Looks up the tenant for a raw API key presented in a request.
+    /// `None` for an unknown or revoked key — callers must not
+    /// distinguish those cases in the response (both are just "401").
+    pub async fn authenticate_api_key(&self, raw_key: &str) -> Result<Option<TenantId>> {
+        let hash = sha256(raw_key.as_bytes());
+        let row = sqlx::query(
+            "select tenant_id from api_keys where key_sha256 = $1 and revoked_at is null",
+        )
+        .bind(&hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.get("tenant_id")))
     }
 
     // ---- scripts ----
@@ -438,6 +477,39 @@ impl PgStore {
         Ok(result.rows_affected() as i64)
     }
 
+    // ---- webhooks ----
+
+    /// Returns the raw token (shown once, like an API key — only the hash
+    /// is persisted) alongside the webhook id.
+    pub async fn create_webhook(&self, script_id: ScriptId) -> Result<(Uuid, String)> {
+        let raw = generate_api_key(); // same shape/entropy requirements as an API key
+        let hash = sha256(raw.as_bytes());
+        let row = sqlx::query(
+            "insert into webhooks (script_id, token_sha256) values ($1, $2) returning id",
+        )
+        .bind(script_id)
+        .bind(&hash)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((row.get("id"), raw))
+    }
+
+    /// `(webhook_id, script_id, hmac_secret)` for an enabled webhook
+    /// matching this raw token, or `None`.
+    pub async fn find_webhook_by_token(
+        &self,
+        raw_token: &str,
+    ) -> Result<Option<(Uuid, ScriptId, Option<Vec<u8>>)>> {
+        let hash = sha256(raw_token.as_bytes());
+        let row = sqlx::query(
+            "select id, script_id, hmac_secret from webhooks where token_sha256 = $1 and enabled",
+        )
+        .bind(&hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| (r.get("id"), r.get("script_id"), r.get("hmac_secret"))))
+    }
+
     // ---- kv (per-script state, used by the capability broker) ----
 
     pub async fn kv_get(
@@ -624,4 +696,14 @@ fn run_from_row(row: &sqlx::postgres::PgRow) -> Run {
 pub fn sha256(bytes: &[u8]) -> Vec<u8> {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes).to_vec()
+}
+
+/// 32 random bytes (CSPRNG via `rand`'s `ThreadRng`), hex-encoded — safe
+/// to put straight in an `Authorization: Bearer` header, unambiguous to
+/// copy-paste (no base64 padding/URL-safety questions).
+fn generate_api_key() -> String {
+    use rand::RngCore;
+    let mut buf = [0u8; 32];
+    rand::rng().fill_bytes(&mut buf);
+    hex::encode(buf)
 }
