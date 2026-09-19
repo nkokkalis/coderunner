@@ -28,11 +28,31 @@ const MAX_HEADER_BYTES: usize = 64 << 10;
 pub struct Broker {
     store: PgStore,
     host_policy: HostPolicy,
+    /// `None` when the deployment has no `NATS_URL` configured — `emit`
+    /// then fails with a clear error instead of silently pretending to
+    /// have published anything.
+    events: Option<async_nats::jetstream::Context>,
 }
 
 impl Broker {
     pub fn new(store: PgStore, host_policy: HostPolicy) -> Self {
-        Broker { store, host_policy }
+        Broker {
+            store,
+            host_policy,
+            events: None,
+        }
+    }
+
+    pub fn with_events(
+        store: PgStore,
+        host_policy: HostPolicy,
+        events: async_nats::jetstream::Context,
+    ) -> Self {
+        Broker {
+            store,
+            host_policy,
+            events: Some(events),
+        }
     }
 
     pub async fn handle(&self, script_id: ScriptId, req: CapReq) -> CapResult {
@@ -83,15 +103,51 @@ impl Broker {
                     message: e.to_string(),
                 },
             },
-            CapReq::Emit { topic, .. } => {
-                // Wired to the event bus in a later commit (webhooks/NATS).
-                // Not silently accepted: scripts that depend on emit
-                // actually fanning out should see a clear denial rather
-                // than believe it worked, until that's true.
-                CapResult::Error {
-                    message: format!("emit to {topic:?}: event bus not yet wired"),
+            CapReq::Emit { topic, payload } => self.emit(script_id, &topic, payload).await,
+        }
+    }
+
+    /// Publishes to `coderunner.events.{tenant_id}.{topic}` — namespaced
+    /// per tenant so one tenant's scripts can never accidentally (or
+    /// deliberately) trigger another's event triggers, since
+    /// `list_event_triggers_by_source` matches on the full subject.
+    ///
+    /// Known limitation: this enforces `RunLimits::emit_budget` (a cap on
+    /// emits *within* a single run, already applied in the worker before
+    /// this is ever called) but nothing yet tracks `max_chain_depth`
+    /// *across* runs — the plan's design for capping a self-triggering
+    /// cascade (script A emits something that triggers script B which
+    /// emits back to something that triggers script A). A pathological
+    /// trigger cycle could still loop indefinitely across many runs even
+    /// though each individual run's own emit count is bounded. Needs a
+    /// `chain_depth` column threaded through `insert_pending_run` and
+    /// into here before that's closed — noted, not yet done.
+    async fn emit(&self, script_id: ScriptId, topic: &str, payload: Vec<u8>) -> CapResult {
+        let Some(events) = &self.events else {
+            return CapResult::Error {
+                message: "emit: no event bus configured for this deployment (NATS_URL not set)"
+                    .to_string(),
+            };
+        };
+        let tenant_id = match self.store.get_script(script_id).await {
+            Ok(s) => s.tenant_id,
+            Err(e) => {
+                return CapResult::Error {
+                    message: e.to_string(),
                 }
             }
+        };
+        let subject = format!("coderunner.events.{tenant_id}.{topic}");
+        match events.publish(subject, payload.into()).await {
+            Ok(ack) => match ack.await {
+                Ok(_) => CapResult::Emit,
+                Err(e) => CapResult::Error {
+                    message: format!("emit: publish not acknowledged: {e}"),
+                },
+            },
+            Err(e) => CapResult::Error {
+                message: format!("emit: publish failed: {e}"),
+            },
         }
     }
 

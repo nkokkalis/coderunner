@@ -10,6 +10,7 @@ use coderunner_core::RunLimits;
 use coderunner_proto::{CapReq, CapResult};
 use coderunner_server::broker::Broker;
 use coderunner_server::storage::PgStore;
+use futures::StreamExt;
 use uuid::Uuid;
 
 async fn broker() -> (Broker, PgStore) {
@@ -210,8 +211,8 @@ async fn kv_round_trips_through_broker() {
 }
 
 #[tokio::test]
-async fn emit_is_explicitly_denied_until_the_event_bus_is_wired() {
-    let (broker, store) = broker().await;
+async fn emit_is_explicitly_denied_without_an_event_bus_configured() {
+    let (broker, store) = broker().await; // Broker::new — no events configured
     let script_id = fresh_script(&store).await;
     let result = broker
         .handle(
@@ -226,4 +227,51 @@ async fn emit_is_explicitly_denied_until_the_event_bus_is_wired() {
         matches!(result, CapResult::Error { .. }),
         "emit must fail loudly, not silently pretend to succeed"
     );
+}
+
+#[tokio::test]
+async fn emit_publishes_to_the_tenant_scoped_subject_on_a_real_nats_server() {
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:dev@localhost:15432/coderunner".to_string());
+    let store = PgStore::connect(&url).await.unwrap();
+    let script_id = fresh_script(&store).await;
+    let tenant_id = store.get_script(script_id).await.unwrap().tenant_id;
+
+    let nats_url =
+        std::env::var("NATS_URL").unwrap_or_else(|_| "nats://localhost:14222".to_string());
+    let client = async_nats::connect(&nats_url).await.unwrap();
+    let js = async_nats::jetstream::new(client.clone());
+    let expected_subject = format!("coderunner.events.{tenant_id}.orders.created");
+    js.get_or_create_stream(async_nats::jetstream::stream::Config {
+        name: format!("test-emit-stream-{}", Uuid::new_v4()),
+        subjects: vec![expected_subject.clone()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let mut sub = client.subscribe(expected_subject.clone()).await.unwrap();
+
+    let broker = Broker::with_events(store, HostPolicy::default(), js);
+    let result = broker
+        .handle(
+            script_id,
+            CapReq::Emit {
+                topic: "orders.created".to_string(),
+                payload: serde_json::to_vec(&serde_json::json!({"id": 7})).unwrap(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, CapResult::Emit),
+        "expected Emit, got {result:?}"
+    );
+
+    let received = tokio::time::timeout(std::time::Duration::from_secs(5), sub.next())
+        .await
+        .unwrap()
+        .expect("no message received");
+    assert_eq!(received.subject.as_str(), expected_subject);
+    let payload: serde_json::Value = serde_json::from_slice(&received.payload).unwrap();
+    assert_eq!(payload, serde_json::json!({"id": 7}));
 }

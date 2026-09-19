@@ -104,7 +104,23 @@ async fn serve() -> anyhow::Result<()> {
         pool_size,
         watchdog_grace: Duration::from_secs(env_parse("WATCHDOG_GRACE_SECONDS", 10u64)),
     });
-    let broker = Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default());
+    // Separate connection from the one run_event_loop makes below (if
+    // NATS_URL is set) — simpler than threading a shared client through
+    // both, and an extra idle NATS connection is cheap.
+    let broker = match env::var("NATS_URL") {
+        Ok(nats_url) => match async_nats::connect(&nats_url).await {
+            Ok(client) => Broker::with_events(
+                store.clone(),
+                coderunner_core::ssrf::HostPolicy::default(),
+                async_nats::jetstream::new(client),
+            ),
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to connect to NATS for emit(); scripts calling emit() will see a clear error");
+                Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default())
+            }
+        },
+        Err(_) => Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default()),
+    };
 
     let scheduler_config = SchedulerConfig {
         node_id: env_var("NODE_ID", &format!("node-{}", uuid::Uuid::new_v4())),
