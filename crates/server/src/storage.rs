@@ -315,6 +315,17 @@ impl PgStore {
         Ok(rows.iter().map(trigger_from_row).collect())
     }
 
+    /// Whether this trigger has a run that hasn't finished yet
+    /// (`pending`, `leased`, or `running`) — what `OverlapPolicy::Skip`
+    /// checks before materializing a new one.
+    pub async fn trigger_has_active_run(&self, trigger_id: TriggerId) -> Result<bool> {
+        let row = sqlx::query("select exists(select 1 from runs where trigger_id = $1 and status in ('pending', 'leased', 'running')) as e")
+            .bind(trigger_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.get("e"))
+    }
+
     pub async fn set_trigger_next_run(
         &self,
         id: TriggerId,
@@ -397,16 +408,57 @@ impl PgStore {
     /// setting `status = leased` and a lease deadline. `SKIP LOCKED` means
     /// N dispatcher nodes cooperate for free — each just takes whatever
     /// isn't already locked by another node's in-flight transaction.
+    /// Leases due `pending` runs, skipping any whose script is already at
+    /// `scripts.max_concurrency` in-flight runs (`leased` + `running`).
+    /// That cap is best-effort under concurrent multi-node dispatch, not
+    /// airtight: the in-flight count is computed and acted on in the same
+    /// statement, but two nodes racing this at the same instant could
+    /// each see the same count and both lease, overshooting the cap by a
+    /// small, bounded amount. Making it airtight would need a lock on the
+    /// `scripts` row itself, which is real contention to pay for a soft
+    /// resource guard rather than a security boundary — not worth it
+    /// here. `overlap_policy` (Skip/Allow/Queue) is accepted by the API
+    /// and stored, but only `max_concurrency` is enforced at lease time
+    /// so far; the finer Skip-vs-Queue distinction (skip creating a new
+    /// run at materialization time vs. always create one but let it wait
+    /// here) isn't wired up yet.
     pub async fn lease_pending_runs(
         &self,
         owner: &str,
         lease_seconds: i64,
         limit: i64,
     ) -> Result<Vec<Run>> {
+        // `in_flight` is a snapshot at the start of this statement — it
+        // does NOT update as rows get leased further down in the same
+        // statement, so a plain `count < max_concurrency` filter would
+        // let every pending run of a script pass independently, all
+        // seeing the same stale count (caught by a test leasing 2 pending
+        // runs on a max_concurrency=1 script in one call and getting
+        // both). `ranked`'s per-script row_number fixes that: it caps how
+        // many of a script's own pending runs this *batch* may take,
+        // rather than comparing each one to the same static count.
         let rows = sqlx::query(
-            "with due as (
+            "with in_flight as (
+                select script_id, count(*) as n
+                from runs
+                where status in ('leased', 'running')
+                group by script_id
+             ),
+             ranked as (
+                select r.id,
+                       row_number() over (partition by r.script_id order by r.run_at) as rn,
+                       s.max_concurrency - coalesce(f.n, 0) as capacity
+                from runs r
+                join scripts s on s.id = r.script_id
+                left join in_flight f on f.script_id = r.script_id
+                where r.status = 'pending' and r.run_at <= now()
+             ),
+             eligible as (
+                select id from ranked where rn <= capacity
+             ),
+             due as (
                 select id from runs
-                where status = 'pending' and run_at <= now()
+                where id in (select id from eligible)
                 order by run_at
                 limit $3
                 for update skip locked

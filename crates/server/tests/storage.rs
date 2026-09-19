@@ -198,6 +198,92 @@ async fn lease_pending_runs_transitions_status_and_is_exclusive() {
 }
 
 #[tokio::test]
+async fn lease_pending_runs_respects_max_concurrency() {
+    let store = store().await;
+    let tenant_id = fresh_tenant(&store).await;
+    // create_script hardcodes max_concurrency to 1 today (no API to set
+    // it otherwise yet) — exactly what this test wants to exercise.
+    let (script_id, version_id) = fresh_script(&store, tenant_id).await;
+
+    let run_a = store
+        .insert_pending_run(
+            tenant_id,
+            script_id,
+            version_id,
+            None,
+            None,
+            serde_json::json!({}),
+            &format!("mc-a-{}", Uuid::new_v4()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let run_b = store
+        .insert_pending_run(
+            tenant_id,
+            script_id,
+            version_id,
+            None,
+            None,
+            serde_json::json!({}),
+            &format!("mc-b-{}", Uuid::new_v4()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Even with a generous limit, only 1 of the 2 should lease — the
+    // script's max_concurrency is 1 and neither run is in flight yet, so
+    // exactly one gets through.
+    let leased = store
+        .lease_pending_runs("node-a", 30, 10_000)
+        .await
+        .unwrap();
+    let leased_for_script: Vec<_> = leased
+        .iter()
+        .filter(|r| r.id == run_a || r.id == run_b)
+        .collect();
+    assert_eq!(
+        leased_for_script.len(),
+        1,
+        "max_concurrency=1 must cap in-flight runs for this script to 1"
+    );
+
+    // The other one stays pending until the first finishes.
+    let still_leased = store
+        .lease_pending_runs("node-a", 30, 10_000)
+        .await
+        .unwrap();
+    assert!(
+        !still_leased.iter().any(|r| r.id == run_a || r.id == run_b),
+        "second run must not lease while the first is still in flight"
+    );
+
+    let in_flight_id = leased_for_script[0].id;
+    store
+        .finish_run(
+            in_flight_id,
+            RunStatus::Succeeded,
+            Some(1),
+            Some(1),
+            Some(serde_json::json!(null)),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let other_id = if in_flight_id == run_a { run_b } else { run_a };
+    let after_finish = store
+        .lease_pending_runs("node-a", 30, 10_000)
+        .await
+        .unwrap();
+    assert!(
+        after_finish.iter().any(|r| r.id == other_id),
+        "the remaining run should lease now that concurrency freed up"
+    );
+}
+
+#[tokio::test]
 async fn reap_expired_leases_requeues_and_kills_past_max_attempts() {
     let store = store().await;
     let tenant_id = fresh_tenant(&store).await;

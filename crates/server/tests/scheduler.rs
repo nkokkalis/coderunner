@@ -200,6 +200,61 @@ async fn misfire_backfill_all_creates_one_run_per_missed_tick_up_to_cap() {
 }
 
 #[tokio::test]
+async fn overlap_skip_does_not_materialize_while_a_previous_run_is_still_active() {
+    let store = store().await;
+    let script_id = fresh_script_with_source(&store, "return 1").await;
+    let past = Utc::now() - chrono::Duration::seconds(5);
+    let trigger_id = store
+        .create_trigger(
+            script_id,
+            TriggerKind::Interval,
+            None,
+            None,
+            Some(60_000),
+            None,
+            MisfirePolicy::Skip,
+            OverlapPolicy::Skip,
+            Some(past),
+        )
+        .await
+        .unwrap();
+
+    // First tick: nothing in flight yet, so it fires normally.
+    materializer_tick(&store, &cfg("node-a")).await.unwrap();
+    let after_first = store.list_runs(script_id, 10).await.unwrap();
+    assert_eq!(
+        after_first.len(),
+        1,
+        "first tick should fire since nothing was in flight"
+    );
+
+    // Force the trigger due again immediately, without the previous run
+    // having finished — simulates the tick landing while a slow run from
+    // last time is still pending/leased/running.
+    let now = Utc::now();
+    store
+        .set_trigger_next_run(
+            trigger_id,
+            now - chrono::Duration::seconds(1),
+            now - chrono::Duration::minutes(2),
+        )
+        .await
+        .unwrap();
+
+    materializer_tick(&store, &cfg("node-a")).await.unwrap();
+    let after_second = store.list_runs(script_id, 10).await.unwrap();
+    assert_eq!(
+        after_second.len(),
+        1,
+        "overlap Skip must not materialize a new run while the previous one is still active"
+    );
+
+    // But next_run_at still advances — Skip isn't a pause, it's "don't stack up".
+    let trigger = store.get_trigger(trigger_id).await.unwrap();
+    assert!(trigger.next_run_at.unwrap() > now);
+}
+
+#[tokio::test]
 async fn dispatcher_runs_a_leased_run_to_completion() {
     let store = store().await;
     let script_id = fresh_script_with_source(&store, "local p = ... return p.n + 1").await;

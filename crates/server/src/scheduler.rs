@@ -120,6 +120,24 @@ pub async fn materializer_tick(
             continue;
         };
 
+        // OverlapPolicy::Skip: don't pile another run on top of one this
+        // trigger already has in flight. next_run_at still advances below
+        // either way — Skip means "don't stack up", not "pause forever".
+        if trigger.overlap_policy == coderunner_core::OverlapPolicy::Skip {
+            match store.trigger_has_active_run(trigger.id).await {
+                Ok(true) => {
+                    store
+                        .set_trigger_next_run(trigger.id, resolution.next_run_at, now)
+                        .await?;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(trigger_id = %trigger.id, error = %e, "failed to check for an active run; proceeding as if there wasn't one");
+                }
+            }
+        }
+
         for occurrence in &resolution.backfill {
             let key = scheduled_idempotency_key(trigger.id, *occurrence);
             let inserted = store
