@@ -55,7 +55,20 @@ impl Broker {
         }
     }
 
+    #[tracing::instrument(skip_all, fields(script_id = %script_id, kind = cap_req_kind(&req)))]
     pub async fn handle(&self, script_id: ScriptId, req: CapReq) -> CapResult {
+        let kind = cap_req_kind(&req);
+        let result = self.dispatch(script_id, req).await;
+        let outcome = if matches!(result, CapResult::Error { .. }) {
+            "error"
+        } else {
+            "ok"
+        };
+        metrics::counter!("cap_requests_total", "kind" => kind, "result" => outcome).increment(1);
+        result
+    }
+
+    async fn dispatch(&self, script_id: ScriptId, req: CapReq) -> CapResult {
         match req {
             CapReq::HttpFetch {
                 method,
@@ -284,6 +297,17 @@ fn is_request_header_denied(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "host" | "content-length" | "transfer-encoding"
     )
+}
+
+fn cap_req_kind(req: &CapReq) -> &'static str {
+    match req {
+        CapReq::HttpFetch { .. } => "http.fetch",
+        CapReq::KvGet { .. } => "kv.get",
+        CapReq::KvSet { .. } => "kv.set",
+        CapReq::KvDelete { .. } => "kv.delete",
+        CapReq::KvList { .. } => "kv.list",
+        CapReq::Emit { .. } => "emit",
+    }
 }
 
 fn is_hop_by_hop(name: &str) -> bool {

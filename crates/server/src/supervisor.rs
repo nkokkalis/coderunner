@@ -221,12 +221,15 @@ impl Supervisor {
                 // IPC-level failure (worker crashed mid-run, protocol
                 // error). Let `worker` drop — kill_on_drop tears down the
                 // process.
+                metrics::counter!("worker_restarts_total", "reason" => "ipc_error").increment(1);
                 Err(e.into())
             }
             Err(_elapsed) => {
                 // The hard backstop: SIGKILL, don't wait for the VM's own
                 // cooperative deadline (which may never fire — this is
                 // exactly the "stuck in a host call" case).
+                metrics::counter!("worker_restarts_total", "reason" => "watchdog_timeout")
+                    .increment(1);
                 let _ = worker.child.kill().await;
                 Ok((
                     RunOutcome::Failed {

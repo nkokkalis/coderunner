@@ -42,6 +42,13 @@ nats:
   # webhook triggers all work with this unset.
   url: "nats://nats.nats-system.svc.cluster.local:4222"
 
+# OTLP/gRPC trace export is optional (see README.md's Observability
+# section) -- unset (empty string, the default) means stdout logs only,
+# nothing leaves the process. /metrics always works regardless, no
+# configuration needed.
+otel:
+  exporterOtlpEndpoint: ""
+
 resources:
   requests:
     cpu: "500m"

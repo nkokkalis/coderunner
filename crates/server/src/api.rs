@@ -29,6 +29,7 @@ use crate::storage::{PgStore, StoreError};
 pub struct AppState {
     pub store: PgStore,
     pub compiler: Compiler,
+    pub metrics_handle: metrics_exporter_prometheus::PrometheusHandle,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -48,6 +49,7 @@ pub fn router(state: AppState) -> Router {
         .route("/hooks/{token}", post(webhook_ingress))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
         .with_state(state)
 }
 
@@ -492,4 +494,11 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
         Ok(_) => StatusCode::OK,
         Err(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
+}
+
+/// No auth: this is the Prometheus scrape endpoint, matching `/healthz`
+/// and `/readyz` above — cluster-internal by convention (see the
+/// NetworkPolicy in `deploy/`), not tenant-scoped data.
+async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
+    state.metrics_handle.render()
 }

@@ -98,6 +98,7 @@ fn cadence_for(trigger: &coderunner_core::Trigger) -> Option<Cadence> {
 /// into the runs its misfire policy calls for, advance `next_run_at`.
 /// Returns the number of runs created (for logging/metrics, not tested
 /// precisely since misfire backfill counts vary by test timing).
+#[tracing::instrument(skip_all)]
 pub async fn materializer_tick(
     store: &PgStore,
     cfg: &SchedulerConfig,
@@ -219,6 +220,7 @@ pub async fn run_materializer_loop(
 /// uses the pool — a `for` loop with `.await` inside it here would leave
 /// every worker but one sitting idle regardless of pool size, which is
 /// exactly the bug an earlier version of this function had.
+#[tracing::instrument(skip_all)]
 pub async fn dispatcher_tick(
     store: &PgStore,
     supervisor: &Arc<Supervisor>,
@@ -249,12 +251,16 @@ pub async fn dispatcher_tick(
     Ok(n)
 }
 
+#[tracing::instrument(skip_all, fields(run_id = %run.id, script_id = %run.script_id))]
 async fn process_leased_run(
     store: &PgStore,
     supervisor: &Arc<Supervisor>,
     broker: &Broker,
     run: coderunner_core::Run,
 ) -> Result<(), StoreError> {
+    let queue_delay = (Utc::now() - run.run_at).to_std().unwrap_or_default();
+    metrics::histogram!("run_queue_delay_seconds").record(queue_delay.as_secs_f64());
+
     let Ok(version) = store.get_script_version(run.script_version_id).await else {
         return store
             .finish_run(
@@ -310,6 +316,7 @@ async fn process_leased_run(
 
     match outcome_result {
         Ok((coderunner_proto::RunOutcome::Succeeded { result }, stats)) => {
+            record_run_metrics("succeeded", Some(stats.duration_ms));
             let result_json: serde_json::Value =
                 serde_json::from_slice(&result).unwrap_or(serde_json::Value::Null);
             store
@@ -324,6 +331,7 @@ async fn process_leased_run(
                 .await
         }
         Ok((coderunner_proto::RunOutcome::Failed { error }, stats)) => {
+            record_run_metrics("failed", Some(stats.duration_ms));
             store
                 .finish_run(
                     run.id,
@@ -336,6 +344,11 @@ async fn process_leased_run(
                 .await
         }
         Err(e) => {
+            // No `stats` here: the supervisor call itself errored (e.g.
+            // the worker died before ever reporting Finished), so there's
+            // no worker-reported duration to record — only that this run
+            // reached a terminal (failed) status at all.
+            record_run_metrics("failed", None);
             store
                 .finish_run(
                     run.id,
@@ -347,6 +360,13 @@ async fn process_leased_run(
                 )
                 .await
         }
+    }
+}
+
+fn record_run_metrics(status: &'static str, duration_ms: Option<u64>) {
+    metrics::counter!("runs_total", "status" => status).increment(1);
+    if let Some(ms) = duration_ms {
+        metrics::histogram!("run_duration_seconds").record(ms as f64 / 1000.0);
     }
 }
 
@@ -372,7 +392,11 @@ pub async fn run_dispatcher_loop(
 }
 
 pub async fn reaper_tick(store: &PgStore, cfg: &SchedulerConfig) -> Result<i64, StoreError> {
-    store.reap_expired_leases(cfg.reaper_batch).await
+    let reaped = store.reap_expired_leases(cfg.reaper_batch).await?;
+    if reaped > 0 {
+        metrics::counter!("lease_expired_total").increment(reaped as u64);
+    }
+    Ok(reaped)
 }
 
 pub async fn run_reaper_loop(
@@ -386,6 +410,13 @@ pub async fn run_reaper_loop(
             Ok(n) if n > 0 => tracing::info!(reaped = n, "reaper tick"),
             Ok(_) => {}
             Err(e) => tracing::error!(error = %e, "reaper tick failed"),
+        }
+        // Piggybacking the pending_runs gauge on the reaper's own cadence
+        // rather than a fourth loop: it's a queue-depth signal, not
+        // something that needs to be fresher than every ~10s.
+        match store.count_pending_runs().await {
+            Ok(n) => metrics::gauge!("pending_runs").set(n as f64),
+            Err(e) => tracing::warn!(error = %e, "failed to read pending_runs count"),
         }
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}

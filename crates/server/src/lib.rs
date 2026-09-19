@@ -6,4 +6,5 @@ pub mod events;
 pub mod scheduler;
 pub mod storage;
 pub mod supervisor;
+pub mod telemetry;
 pub mod worker_ipc;

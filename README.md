@@ -186,6 +186,52 @@ Notable choices, all commented in-file:
   each finishes whatever tick is already in progress before actually
   stopping, rather than aborting an in-flight run mid-execution.
 
+## Observability
+
+**Metrics** (`crates/server/src/telemetry.rs`): `GET /metrics` always
+exists and always works, no configuration needed — the `metrics` crate's
+process-global recorder is installed at startup and rendered as
+Prometheus text on every scrape (the Deployment/Helm chart's
+`prometheus.io/scrape` annotations already point at it). Emitted today:
+
+| Metric | Type | Labels | Where |
+|---|---|---|---|
+| `runs_total` | counter | `status` | `scheduler.rs`, on every terminal outcome |
+| `run_duration_seconds` | histogram | — | `scheduler.rs`, worker-reported wall-clock time |
+| `run_queue_delay_seconds` | histogram | — | `scheduler.rs`, `run_at` → dispatch start |
+| `pending_runs` | gauge | — | `scheduler.rs`, sampled on the reaper's cadence |
+| `lease_expired_total` | counter | — | `scheduler.rs`, runs the reaper reclaimed |
+| `worker_restarts_total` | counter | `reason` (`ipc_error`\|`watchdog_timeout`) | `supervisor.rs` |
+| `cap_requests_total` | counter | `kind`, `result` (`ok`\|`error`) | `broker.rs`, every capability call a script makes |
+
+Verified against a real running server, not just read off the source:
+created a script, ran it manually, and confirmed `runs_total`,
+`run_duration_seconds`, `run_queue_delay_seconds`, and `pending_runs`
+all showed real non-zero values on `/metrics`; a second script calling
+`http.fetch` produced `cap_requests_total{kind="http.fetch",
+result="ok"} 1`.
+
+**Traces**: set `OTEL_EXPORTER_OTLP_ENDPOINT` (the standard OTel SDK env
+var, e.g. `http://otel-collector:4317`) and every `tracing` span in the
+server — `materializer_tick`, `dispatcher_tick`, `process_leased_run`
+(tagged with `run_id`/`script_id`), every capability broker call
+(tagged with `kind`) — exports over OTLP/gRPC via
+`tracing-opentelemetry`, alongside the existing structured stdout logs
+(both layers run together; OTLP is additive, not a replacement). Unset,
+the service behaves exactly as before this feature existed: stdout
+logs only, nothing leaves the process. Verified for real: ran a local
+OTel Collector (`otel/opentelemetry-collector`, debug exporter),
+pointed a live server at it, and confirmed real spans arrived with
+correct trace IDs and parent/child nesting — `process_leased_run` spans
+nested under their `dispatcher_tick` span, carrying the `run_id`/
+`script_id` fields, with the run's own log lines attached as span
+events.
+
+Nothing here is per-tenant — `/metrics` and traces cover the whole
+process, not one tenant's slice of it. That's intentional: this is
+operator-facing telemetry (capacity planning, alerting, debugging a
+stuck dispatcher), not tenant-facing usage data.
+
 ## Known limitations (not fixed, flagged deliberately rather than silently)
 
 - **`max_chain_depth` isn't enforced.** `emit()` can trigger another

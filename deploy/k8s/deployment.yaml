@@ -75,6 +75,11 @@ spec:
                   name: coderunner-config
                   key: nats_url
                   optional: true # event triggers are optional; cron/interval/webhooks work without NATS
+            # Uncomment to export traces via OTLP/gRPC (see README.md's
+            # Observability section). /metrics works with no config either
+            # way.
+            # - name: OTEL_EXPORTER_OTLP_ENDPOINT
+            #   value: "http://otel-collector.observability.svc.cluster.local:4317"
           # No emptyDir/writable paths mounted: workers write nothing to
           # disk (Landlock denies it anyway) and the server itself is
           # stateless besides its Postgres connection.

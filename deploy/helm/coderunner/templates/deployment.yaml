@@ -60,6 +60,10 @@ spec:
             - name: INSECURE_DEV
               value: "1"
             {{- end }}
+            {{- if .Values.otel.exporterOtlpEndpoint }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.otel.exporterOtlpEndpoint | quote }}
+            {{- end }}
             - name: NODE_ID
               valueFrom:
                 fieldRef:

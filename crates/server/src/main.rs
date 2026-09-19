@@ -44,21 +44,23 @@ fn default_runner_bin() -> PathBuf {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    let tracing_guard = coderunner_server::telemetry::init_tracing("coderunner-server")?;
 
     let mut args = env::args().skip(1);
-    if let Some(cmd) = args.next() {
+    let result = if let Some(cmd) = args.next() {
         if cmd == "bootstrap-tenant" {
             let name = args.next().ok_or_else(|| {
                 anyhow::anyhow!("usage: coderunner-server bootstrap-tenant <name>")
             })?;
-            return bootstrap_tenant(&name).await;
+            bootstrap_tenant(&name).await
+        } else {
+            serve().await
         }
-    }
-
-    serve().await
+    } else {
+        serve().await
+    };
+    tracing_guard.shutdown();
+    result
 }
 
 /// One-shot CLI helper: create a tenant and print a fresh API key to
@@ -177,10 +179,14 @@ async fn serve() -> anyhow::Result<()> {
         })
     });
 
+    let metrics_handle = coderunner_server::telemetry::init_metrics()?;
+    coderunner_server::telemetry::describe_metrics();
+
     let draining = Arc::new(AtomicBool::new(false));
     let app = router(AppState {
         store: store.clone(),
         compiler,
+        metrics_handle,
     })
     .layer(tower_http::trace::TraceLayer::new_for_http());
     let app = with_draining_readyz(app, draining.clone());

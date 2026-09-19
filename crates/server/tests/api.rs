@@ -40,9 +40,17 @@ async fn test_app() -> (axum::Router, PgStore, String) {
         .await
         .unwrap();
     let compiler = Compiler::new(runner_bin_path(), true);
+    // Not install_recorder(): that sets the process-global recorder,
+    // which can only happen once per test binary, but every test in this
+    // file calls setup(). A local, uninstalled handle is all /metrics
+    // needs to render something.
+    let metrics_handle = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .build_recorder()
+        .handle();
     let app = router(AppState {
         store: store.clone(),
         compiler,
+        metrics_handle,
     });
     (app, store, raw_key)
 }

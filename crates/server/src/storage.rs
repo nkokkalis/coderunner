@@ -555,6 +555,16 @@ impl PgStore {
         Ok(result.rows_affected() as i64)
     }
 
+    /// Backs the `pending_runs` gauge (see `telemetry.rs`) — the queue
+    /// depth is the single most direct signal that dispatch is falling
+    /// behind materialization, whatever the cause.
+    pub async fn count_pending_runs(&self) -> Result<i64> {
+        let row: (i64,) = sqlx::query_as("select count(*) from runs where status = 'pending'")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.0)
+    }
+
     // ---- webhooks ----
 
     /// Returns the raw token (shown once, like an API key — only the hash
