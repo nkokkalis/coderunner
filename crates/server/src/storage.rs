@@ -348,7 +348,8 @@ impl PgStore {
     pub async fn get_run(&self, id: RunId) -> Result<Run> {
         let row = sqlx::query(
             "select id, tenant_id, script_id, script_version_id, trigger_id, status::text,
-                    scheduled_for, run_at, attempt, payload, idempotency_key
+                    scheduled_for, run_at, attempt, payload, idempotency_key,
+                    started_at, finished_at, duration_ms, mem_peak_bytes, result, error
              from runs where id = $1",
         )
         .bind(id)
@@ -361,7 +362,8 @@ impl PgStore {
     pub async fn list_runs(&self, script_id: ScriptId, limit: i64) -> Result<Vec<Run>> {
         let rows = sqlx::query(
             "select id, tenant_id, script_id, script_version_id, trigger_id, status::text,
-                    scheduled_for, run_at, attempt, payload, idempotency_key
+                    scheduled_for, run_at, attempt, payload, idempotency_key,
+                    started_at, finished_at, duration_ms, mem_peak_bytes, result, error
              from runs where script_id = $1 order by run_at desc limit $2",
         )
         .bind(script_id)
@@ -394,7 +396,8 @@ impl PgStore {
              from due where runs.id = due.id
              returning runs.id, runs.tenant_id, runs.script_id, runs.script_version_id, runs.trigger_id,
                        runs.status::text, runs.scheduled_for, runs.run_at, runs.attempt, runs.payload,
-                       runs.idempotency_key",
+                       runs.idempotency_key, runs.started_at, runs.finished_at, runs.duration_ms,
+                       runs.mem_peak_bytes, runs.result, runs.error",
         )
         .bind(owner)
         .bind(lease_seconds)
@@ -690,6 +693,12 @@ fn run_from_row(row: &sqlx::postgres::PgRow) -> Run {
         attempt: row.get("attempt"),
         payload: row.get("payload"),
         idempotency_key: row.get("idempotency_key"),
+        started_at: row.get("started_at"),
+        finished_at: row.get("finished_at"),
+        duration_ms: row.get("duration_ms"),
+        mem_peak_bytes: row.get("mem_peak_bytes"),
+        result: row.get("result"),
+        error: row.get("error"),
     }
 }
 

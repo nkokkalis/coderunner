@@ -146,14 +146,28 @@ pub async fn materializer_tick(
     Ok(created)
 }
 
-pub async fn run_materializer_loop(store: PgStore, cfg: SchedulerConfig, interval: Duration) {
-    loop {
+/// Ticks until `shutdown` is cancelled, then returns. The sleep between
+/// ticks races the cancellation so a shutdown request is honored
+/// immediately rather than waiting out the rest of the current interval;
+/// a tick already in progress always runs to completion first (checked
+/// only between ticks) so an in-flight run is never aborted mid-flight
+/// just because the process is stopping.
+pub async fn run_materializer_loop(
+    store: PgStore,
+    cfg: SchedulerConfig,
+    interval: Duration,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    while !shutdown.is_cancelled() {
         match materializer_tick(&store, &cfg).await {
             Ok(n) if n > 0 => tracing::debug!(runs_created = n, "materializer tick"),
             Ok(_) => {}
             Err(e) => tracing::error!(error = %e, "materializer tick failed"),
         }
-        tokio::time::sleep(interval).await;
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = shutdown.cancelled() => break,
+        }
     }
 }
 
@@ -282,14 +296,18 @@ pub async fn run_dispatcher_loop(
     broker: Broker,
     cfg: SchedulerConfig,
     interval: Duration,
+    shutdown: tokio_util::sync::CancellationToken,
 ) {
-    loop {
+    while !shutdown.is_cancelled() {
         match dispatcher_tick(&store, &supervisor, &broker, &cfg).await {
             Ok(n) if n > 0 => tracing::debug!(runs_dispatched = n, "dispatcher tick"),
             Ok(_) => {}
             Err(e) => tracing::error!(error = %e, "dispatcher tick failed"),
         }
-        tokio::time::sleep(interval).await;
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = shutdown.cancelled() => break,
+        }
     }
 }
 
@@ -297,13 +315,21 @@ pub async fn reaper_tick(store: &PgStore, cfg: &SchedulerConfig) -> Result<i64, 
     store.reap_expired_leases(cfg.reaper_batch).await
 }
 
-pub async fn run_reaper_loop(store: PgStore, cfg: SchedulerConfig, interval: Duration) {
-    loop {
+pub async fn run_reaper_loop(
+    store: PgStore,
+    cfg: SchedulerConfig,
+    interval: Duration,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    while !shutdown.is_cancelled() {
         match reaper_tick(&store, &cfg).await {
             Ok(n) if n > 0 => tracing::info!(reaped = n, "reaper tick"),
             Ok(_) => {}
             Err(e) => tracing::error!(error = %e, "reaper tick failed"),
         }
-        tokio::time::sleep(interval).await;
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = shutdown.cancelled() => break,
+        }
     }
 }

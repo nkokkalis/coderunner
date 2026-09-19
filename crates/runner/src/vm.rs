@@ -168,6 +168,14 @@ fn run_inner(
         Ok(chunk.call(lua_payload))
     });
 
+    // Sampled once at the end rather than tracked at its true peak (which
+    // would need periodic sampling or an allocator hook) — still far more
+    // useful than the alternative of always reporting 0. mlua's
+    // used_memory() reflects the Luau GC heap size, which only trends
+    // downward on collection, so end-of-run is a reasonable lower-bound
+    // proxy for peak in practice.
+    state.borrow_mut().stats.mem_peak_bytes = lua.used_memory();
+
     let result = match result {
         Ok(inner) => inner,
         Err(e) => {
@@ -512,6 +520,22 @@ mod tests {
             }
             RunOutcome::Failed { error } => panic!("expected success, got: {error}"),
         }
+    }
+
+    #[test]
+    fn mem_peak_bytes_is_populated_not_left_at_zero() {
+        // Regression guard: mem_peak_bytes was silently always 0 until
+        // this test existed — nothing sampled lua.used_memory() anywhere.
+        let out = run(
+            "local t = {} for i = 1, 1000 do t[i] = tostring(i) end return #t",
+            &serde_json::json!(null),
+            RunLimits::default(),
+        );
+        assert!(matches!(out.outcome, RunOutcome::Succeeded { .. }));
+        assert!(
+            out.stats.mem_peak_bytes > 0,
+            "expected non-zero memory usage after allocating 1000 strings"
+        );
     }
 
     #[test]

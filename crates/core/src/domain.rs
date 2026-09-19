@@ -132,6 +132,12 @@ pub struct Run {
     pub attempt: i32,
     pub payload: serde_json::Value,
     pub idempotency_key: String,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub duration_ms: Option<i64>,
+    pub mem_peak_bytes: Option<i64>,
+    pub result: Option<serde_json::Value>,
+    pub error: Option<String>,
 }
 
 /// Resource limits applied to one run, both inside the Luau VM and by the
