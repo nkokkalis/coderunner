@@ -7,6 +7,7 @@ use std::time::Duration;
 use coderunner_server::api::{router, AppState};
 use coderunner_server::broker::Broker;
 use coderunner_server::compiler::Compiler;
+use coderunner_server::events::{run_event_loop, EventSourceConfig};
 use coderunner_server::scheduler::{
     run_dispatcher_loop, run_materializer_loop, run_reaper_loop, SchedulerConfig,
 };
@@ -137,6 +138,29 @@ async fn serve() -> anyhow::Result<()> {
         shutdown.clone(),
     ));
 
+    // NATS is an optional event source (alongside webhooks, which need no
+    // extra config) — only spawned if NATS_URL is actually set, so a
+    // deployment without a NATS cluster isn't forced to have one. No
+    // reconnect/backoff loop here yet: if the connection drops, this task
+    // exits and event-based triggers stop firing until the process
+    // restarts. Fine for v1, worth revisiting before depending on it for
+    // anything latency-sensitive.
+    let events = env::var("NATS_URL").ok().map(|nats_url| {
+        let cfg = EventSourceConfig {
+            nats_url,
+            stream_name: env_var("NATS_STREAM_NAME", "coderunner-events"),
+            subject_filter: env_var("NATS_SUBJECT_FILTER", "coderunner.events.>"),
+            consumer_name: env_var("NATS_CONSUMER_NAME", "coderunner-dispatcher"),
+        };
+        let store = store.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            if let Err(e) = run_event_loop(store, cfg, shutdown).await {
+                tracing::error!(error = %e, "event loop exited");
+            }
+        })
+    });
+
     let draining = Arc::new(AtomicBool::new(false));
     let app = router(AppState {
         store: store.clone(),
@@ -163,7 +187,10 @@ async fn serve() -> anyhow::Result<()> {
     // whichever node picks it up next, once its lease expires.
     shutdown.cancel();
     let _ = tokio::time::timeout(termination_grace, async {
-        tokio::join!(materializer, dispatcher, reaper)
+        let _ = tokio::join!(materializer, dispatcher, reaper);
+        if let Some(events) = events {
+            let _ = events.await;
+        }
     })
     .await;
 

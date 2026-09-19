@@ -1,0 +1,147 @@
+//! Real NATS JetStream server required (see compose.yaml / the README's
+//! local dev instructions) — `NATS_URL` env var, defaults to the local
+//! dev instance. Each test uses its own stream/consumer/subject so tests
+//! can run concurrently without stepping on each other's messages.
+
+use std::time::Duration;
+
+use coderunner_core::{MisfirePolicy, OverlapPolicy, RunLimits, TriggerKind};
+use coderunner_server::events::{run_event_loop, EventSourceConfig};
+use coderunner_server::storage::PgStore;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+async fn store() -> PgStore {
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:dev@localhost:15432/coderunner".to_string());
+    PgStore::connect(&url)
+        .await
+        .expect("connect to test database")
+}
+
+fn nats_url() -> String {
+    std::env::var("NATS_URL").unwrap_or_else(|_| "nats://localhost:14222".to_string())
+}
+
+async fn fresh_script(store: &PgStore) -> Uuid {
+    let tenant_id = store
+        .create_tenant(&format!("events-test-{}", Uuid::new_v4()))
+        .await
+        .unwrap();
+    let script_id = store
+        .create_script(
+            tenant_id,
+            &format!("script-{}", Uuid::new_v4()),
+            RunLimits::default(),
+        )
+        .await
+        .unwrap();
+    store
+        .create_script_version(
+            script_id,
+            "return 1",
+            &coderunner_server::storage::sha256(b"return 1"),
+            &[1],
+            1,
+        )
+        .await
+        .unwrap();
+    script_id
+}
+
+#[tokio::test]
+async fn nats_message_creates_a_pending_run_for_matching_trigger() {
+    let store = store().await;
+    let script_id = fresh_script(&store).await;
+    let subject = format!("coderunner.events.test.{}", Uuid::new_v4());
+
+    store
+        .create_trigger(
+            script_id,
+            TriggerKind::Event,
+            None,
+            None,
+            None,
+            Some(&subject),
+            MisfirePolicy::Skip,
+            OverlapPolicy::Allow,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let cfg = EventSourceConfig {
+        nats_url: nats_url(),
+        stream_name: format!("test-stream-{}", Uuid::new_v4()),
+        subject_filter: subject.clone(),
+        consumer_name: format!("test-consumer-{}", Uuid::new_v4()),
+    };
+
+    let shutdown = CancellationToken::new();
+    let loop_handle = tokio::spawn(run_event_loop(store.clone(), cfg.clone(), shutdown.clone()));
+
+    // Give the consumer a moment to attach before publishing.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let client = async_nats::connect(&cfg.nats_url).await.unwrap();
+    let js = async_nats::jetstream::new(client);
+    js.publish(
+        subject.clone(),
+        serde_json::json!({"order_id": 42}).to_string().into(),
+    )
+    .await
+    .unwrap()
+    .await
+    .unwrap();
+
+    // Poll for the run to show up rather than a fixed sleep-then-check,
+    // since event delivery + insert is async on both ends.
+    let mut found = None;
+    for _ in 0..50 {
+        let runs = store.list_runs(script_id, 10).await.unwrap();
+        if let Some(r) = runs.into_iter().next() {
+            found = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), loop_handle).await;
+
+    let run = found.expect("expected a run to be created from the NATS message within 5s");
+    assert_eq!(run.payload, serde_json::json!({"order_id": 42}));
+    assert!(run.idempotency_key.starts_with(&format!("nats:{subject}:")));
+}
+
+#[tokio::test]
+async fn message_on_unsubscribed_subject_creates_no_run() {
+    let store = store().await;
+    let script_id = fresh_script(&store).await;
+    let subject = format!("coderunner.events.test.{}", Uuid::new_v4());
+    // Deliberately no trigger created for this subject.
+
+    let cfg = EventSourceConfig {
+        nats_url: nats_url(),
+        stream_name: format!("test-stream-{}", Uuid::new_v4()),
+        subject_filter: subject.clone(),
+        consumer_name: format!("test-consumer-{}", Uuid::new_v4()),
+    };
+    let shutdown = CancellationToken::new();
+    let loop_handle = tokio::spawn(run_event_loop(store.clone(), cfg.clone(), shutdown.clone()));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let client = async_nats::connect(&cfg.nats_url).await.unwrap();
+    let js = async_nats::jetstream::new(client);
+    js.publish(subject, serde_json::json!({}).to_string().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), loop_handle).await;
+
+    assert_eq!(store.list_runs(script_id, 10).await.unwrap().len(), 0);
+}

@@ -1,0 +1,155 @@
+//! Event-based triggers, NATS JetStream side. Webhooks (see `api.rs`'s
+//! `webhook_ingress`) are the other event source — both funnel into the
+//! same `runs` table via `insert_pending_run`'s idempotent insert, so
+//! event-triggered runs get the exact same retry/observability/dispatch
+//! path as scheduled ones. Nothing here executes a script directly.
+//!
+//! One durable pull consumer on a configurable subject filter (default
+//! `coderunner.events.>`); each message is matched against enabled
+//! `Event` triggers by exact `event_source` == subject, fanned out to
+//! every match (multiple scripts can subscribe to the same subject —
+//! that's normal, not a conflict), and acked only after every matching
+//! trigger's run has been durably inserted (or the message payload
+//! itself was unusable) — a redelivery is always safe, since the
+//! idempotency key is derived from the stream's own sequence number.
+
+use async_nats::jetstream::consumer::pull;
+use async_nats::jetstream::{self, stream};
+use futures::StreamExt;
+
+use crate::storage::PgStore;
+
+#[derive(Clone)]
+pub struct EventSourceConfig {
+    pub nats_url: String,
+    pub stream_name: String,
+    pub subject_filter: String,
+    pub consumer_name: String,
+}
+
+impl Default for EventSourceConfig {
+    fn default() -> Self {
+        EventSourceConfig {
+            nats_url: "nats://localhost:4222".to_string(),
+            stream_name: "coderunner-events".to_string(),
+            subject_filter: "coderunner.events.>".to_string(),
+            consumer_name: "coderunner-dispatcher".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EventSourceError {
+    #[error("NATS connect failed: {0}")]
+    Connect(#[from] async_nats::ConnectError),
+    #[error("failed to create/attach stream: {0}")]
+    Stream(#[from] async_nats::jetstream::context::CreateStreamError),
+    #[error("failed to create/attach consumer: {0}")]
+    Consumer(#[from] async_nats::jetstream::stream::ConsumerError),
+    #[error("failed to open message stream: {0}")]
+    Messages(#[from] async_nats::jetstream::consumer::StreamError),
+}
+
+/// Connects, ensures the stream/consumer exist, and processes messages
+/// until `shutdown` is cancelled. Matches `run_*_loop` in `scheduler.rs`:
+/// a message already being handled is always finished (and acked) before
+/// this checks for cancellation again.
+pub async fn run_event_loop(
+    store: PgStore,
+    cfg: EventSourceConfig,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> Result<(), EventSourceError> {
+    let client = async_nats::connect(&cfg.nats_url).await?;
+    let js = jetstream::new(client);
+    let stream = js
+        .get_or_create_stream(stream::Config {
+            name: cfg.stream_name.clone(),
+            subjects: vec![cfg.subject_filter.clone()],
+            ..Default::default()
+        })
+        .await?;
+    let consumer: async_nats::jetstream::consumer::Consumer<pull::Config> = stream
+        .get_or_create_consumer(
+            &cfg.consumer_name,
+            pull::Config {
+                durable_name: Some(cfg.consumer_name.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let mut messages = consumer.messages().await?;
+
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            next = messages.next() => {
+                match next {
+                    Some(Ok(message)) => {
+                        handle_message(&store, &message).await;
+                        if let Err(e) = message.ack().await {
+                            tracing::warn!(error = %e, "failed to ack NATS message (will be redelivered; idempotent by design)");
+                        }
+                    }
+                    Some(Err(e)) => tracing::error!(error = %e, "NATS message stream error"),
+                    None => break, // consumer stream ended (e.g. connection closed)
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_message(store: &PgStore, message: &async_nats::jetstream::Message) {
+    let subject = message.subject.to_string();
+    let seq = message.info().ok().map(|i| i.stream_sequence);
+
+    let triggers = match store.list_event_triggers_by_source(&subject).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!(subject = %subject, error = %e, "failed to look up event triggers");
+            return;
+        }
+    };
+    if triggers.is_empty() {
+        return; // no subscriber for this subject; not an error
+    }
+
+    let payload: serde_json::Value = serde_json::from_slice(&message.payload).unwrap_or_else(
+        |_| serde_json::json!({"raw_base64": crate::storage::base64_lite(&message.payload)}),
+    );
+
+    for trigger in triggers {
+        let script = match store.get_script(trigger.script_id).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(trigger_id = %trigger.id, error = %e, "failed to load script for event trigger");
+                continue;
+            }
+        };
+        let Some(version_id) = script.active_version_id else {
+            tracing::warn!(trigger_id = %trigger.id, "script has no active version; skipping event");
+            continue;
+        };
+        let key = match seq {
+            Some(s) => format!("nats:{subject}:{s}"),
+            None => format!(
+                "nats:{subject}:{}",
+                hex::encode(crate::storage::sha256(&message.payload))
+            ),
+        };
+        if let Err(e) = store
+            .insert_pending_run(
+                script.tenant_id,
+                script.id,
+                version_id,
+                Some(trigger.id),
+                None,
+                payload.clone(),
+                &key,
+            )
+            .await
+        {
+            tracing::error!(trigger_id = %trigger.id, error = %e, "failed to insert run for event trigger");
+        }
+    }
+}

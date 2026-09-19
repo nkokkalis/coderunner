@@ -295,6 +295,26 @@ impl PgStore {
         Ok(triggers)
     }
 
+    /// Enabled event triggers whose `event_source` matches an inbound
+    /// event's subject exactly. No `SKIP LOCKED`/leasing here — unlike
+    /// cron/interval triggers there's no `next_run_at` to race over, and
+    /// a fan-out to multiple matching triggers (multiple scripts
+    /// subscribed to the same subject) is the intended behavior, not a
+    /// conflict to arbitrate.
+    pub async fn list_event_triggers_by_source(&self, source: &str) -> Result<Vec<Trigger>> {
+        let rows = sqlx::query(
+            "select id, script_id, kind::text, enabled, cron, timezone, interval_ms,
+                    event_source, event_filter, misfire_policy::text, overlap_policy::text,
+                    max_attempts, backoff_ms, next_run_at, last_run_at
+             from triggers
+             where enabled and kind = 'event' and event_source = $1",
+        )
+        .bind(source)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(trigger_from_row).collect())
+    }
+
     pub async fn set_trigger_next_run(
         &self,
         id: TriggerId,
@@ -705,6 +725,38 @@ fn run_from_row(row: &sqlx::postgres::PgRow) -> Run {
 pub fn sha256(bytes: &[u8]) -> Vec<u8> {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes).to_vec()
+}
+
+/// Minimal base64 for the rare "inbound event/webhook body isn't JSON"
+/// fallback path (both `api.rs`'s webhook ingress and `events.rs`'s NATS
+/// handler use this) — not on any hot path, and pure trivially-verified
+/// encoding rather than a security primitive, so a small hand-rolled
+/// encoder is fine here (unlike hashing — see this crate's git history
+/// for why that distinction matters).
+pub fn base64_lite(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(ALPHABET[(n >> 18 & 0x3f) as usize] as char);
+        out.push(ALPHABET[(n >> 12 & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// 32 random bytes (CSPRNG via `rand`'s `ThreadRng`), hex-encoded — safe

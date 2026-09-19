@@ -413,8 +413,8 @@ async fn webhook_ingress(
         ));
     };
 
-    let payload: serde_json::Value =
-        serde_json::from_slice(&body).unwrap_or_else(|_| json!({"raw_base64": base64_lite(&body)}));
+    let payload: serde_json::Value = serde_json::from_slice(&body)
+        .unwrap_or_else(|_| json!({"raw_base64": crate::storage::base64_lite(&body)}));
 
     let idem = headers
         .get("Idempotency-Key")
@@ -446,36 +446,6 @@ async fn webhook_ingress(
             Json(json!({"status": "duplicate delivery, already accepted"})),
         )),
     }
-}
-
-/// Minimal base64 for the rare "webhook body isn't JSON" fallback path —
-/// not on any hot path, so a hand-rolled encoder (unlike the earlier
-/// SHA-256 mistake) is fine here: this is pure, trivially-verified
-/// encoding, not a security primitive.
-fn base64_lite(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(ALPHABET[(n >> 18 & 0x3f) as usize] as char);
-        out.push(ALPHABET[(n >> 12 & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(n >> 6 & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[(n & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 // ---- health ----
