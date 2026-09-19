@@ -1,0 +1,35 @@
+# Local dev only. Brings up what coderunner-server needs to actually run:
+# Postgres (the coordination point — see migrations/) and NATS JetStream
+# (optional event source; the service runs fine without it, see README).
+#
+#   docker compose up -d
+#   cargo run -p coderunner-server -- bootstrap-tenant "my-tenant"
+#   DATABASE_URL=postgres://postgres:dev@localhost:5432/coderunner \
+#     NATS_URL=nats://localhost:4222 \
+#     cargo run -p coderunner-server
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: dev
+      POSTGRES_DB: coderunner
+    ports:
+      - "5432:5432"
+    volumes:
+      - coderunner-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  nats:
+    image: nats:2-alpine
+    command: ["-js"]
+    ports:
+      - "4222:4222"
+      - "8222:8222" # monitoring UI, http://localhost:8222/varz
+
+volumes:
+  coderunner-postgres:

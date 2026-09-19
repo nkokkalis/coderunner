@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: coderunner
+  labels:
+    app.kubernetes.io/name: coderunner
+spec:
+  selector:
+    app.kubernetes.io/name: coderunner
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: coderunner
+automountServiceAccountToken: false

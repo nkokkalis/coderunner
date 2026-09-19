@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coderunner-config
+data:
+  # Point this at your NATS cluster, or delete the key entirely to run
+  # without event-based (NATS) triggers — cron, interval, and webhook
+  # triggers all work with no NATS at all.
+  nats_url: "nats://nats.nats-system.svc.cluster.local:4222"
+---
+# Placeholder — real deployments should create this via a secrets
+# manager integration (e.g. External Secrets Operator) rather than
+# committing it, obviously. Shown here so `kubectl apply -k` has
+# something to reference and so the required shape (a single `url` key,
+# a standard postgres:// DSN) is documented in-repo.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: coderunner-db
+type: Opaque
+stringData:
+  url: "postgres://coderunner:CHANGEME@postgres.postgres-system.svc.cluster.local:5432/coderunner"

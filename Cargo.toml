@@ -6,7 +6,7 @@ members = ["crates/proto", "crates/core", "crates/runner", "crates/server"]
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.85"
+rust-version = "1.88" # actual floor per the resolved dependency tree, not aspirational — see Dockerfile
 
 [workspace.dependencies]
 coderunner-proto = { path = "crates/proto" }

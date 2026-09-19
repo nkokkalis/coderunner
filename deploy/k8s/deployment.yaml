@@ -1,0 +1,112 @@
+# Runs coderunner-server (which spawns the sandboxed coderunner-runner
+# workers itself, in-pod — see the architecture plan's "pooled sandboxed
+# worker processes" decision). No leader election: N replicas coordinate
+# purely through Postgres SKIP LOCKED leasing, so this scales by just
+# changing `replicas`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coderunner
+  labels:
+    app.kubernetes.io/name: coderunner
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: coderunner
+  # An in-flight run survives a rolling update (the reaper on another pod
+  # picks it up once its lease expires), so there's no need for the
+  # conservatism of a Recreate strategy — but maxUnavailable: 0 still
+  # keeps full capacity through the rollout.
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: coderunner
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      automountServiceAccountToken: false
+      serviceAccountName: coderunner
+      terminationGracePeriodSeconds: 40 # > TERMINATION_GRACE_SECONDS (30) below
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: coderunner
+          image: coderunner:latest # replace with your built/pushed image
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: BIND_ADDR
+              value: "0.0.0.0:8080"
+            - name: WORKER_POOL_SIZE
+              value: "4"
+            - name: TERMINATION_GRACE_SECONDS
+              value: "30"
+            - name: NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: coderunner-db
+                  key: url
+            - name: NATS_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: coderunner-config
+                  key: nats_url
+                  optional: true # event triggers are optional; cron/interval/webhooks work without NATS
+          # No emptyDir/writable paths mounted: workers write nothing to
+          # disk (Landlock denies it anyway) and the server itself is
+          # stateless besides its Postgres connection.
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              memory: "1Gi" # no CPU limit: let it burst under the node's own scheduling
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              # Give the Service's endpoint informer time to stop routing
+              # here before SIGTERM starts the drain sequence in main.rs
+              # (which itself also waits ~2s after the signal for the
+              # same reason, belt and suspenders across two layers).
+              # `sleep` needs k8s 1.29+; on an older cluster replace with
+              # `exec: {command: ["sleep", "5"]}`.
+              sleep:
+                seconds: 5
+      # Landlock needs a 5.13+ kernel; not guaranteed across every node
+      # pool. Uncomment if your nodes don't have it — coderunner-server
+      # refuses to start without Landlock unless this is set, per the
+      # architecture plan's deploy notes. Prefer fixing the node kernel
+      # over reaching for this.
+      # env:
+      #   - name: INSECURE_DEV
+      #     value: "1"

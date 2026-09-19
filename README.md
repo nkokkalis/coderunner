@@ -1,0 +1,225 @@
+# coderunner
+
+Runs user-submitted Luau scripts, sandboxed, on a schedule (cron
+expression or fixed interval) or on an event (an inbound webhook, or a
+NATS JetStream message).
+
+Full design rationale lives in the architecture plan this was built from —
+ask whoever ran this session for it, or see the commit history, which
+mirrors the plan's milestones one-for-one and documents every real bug
+found along the way (there were several; each is called out in its
+commit message, not swept under the rug).
+
+## How it's isolated
+
+```
+Luau VM sandbox (sandbox(true), memory cap, interrupt deadline)
+  -> process hardening (rlimits, Landlock, seccomp — no fs, no network)
+    -> supervisor watchdog (independent SIGKILL on timeout + grace)
+      -> capability broker (worker has no I/O of its own; everything
+         with a side effect — http.fetch, kv.*, emit — is IPC to the
+         parent, which is where SSRF/policy/budget enforcement lives)
+```
+
+A worker process (`coderunner-runner serve`) has no filesystem and no
+network — verified by an integration test that spawns the *real* hardened
+binary and drives it over a real socketpair
+(`crates/runner/tests/hardened_worker.rs`), not just by reading the code.
+
+## Workspace layout
+
+| Crate | What it is |
+|---|---|
+| `coderunner-core` | Domain types, cron/interval scheduling math, SSRF policy. No I/O. |
+| `coderunner-proto` | The IPC wire format between server and runner. No `mlua`, no `sqlx`. |
+| `coderunner-runner` | The sandboxed worker. `mlua` lives *only* here. |
+| `coderunner-server` | API, scheduler, supervisor, capability broker. Never links `mlua`. |
+
+## Running it locally
+
+```sh
+docker compose up -d          # postgres + nats (nats is optional — see below)
+cargo build --workspace       # needed once so both binaries exist next to each other
+cargo run -p coderunner-server -- bootstrap-tenant "my-tenant"
+# -> prints a tenant_id and an api_key; the key is shown once
+
+DATABASE_URL=postgres://postgres:dev@localhost:5432/coderunner \
+  NATS_URL=nats://localhost:4222 \
+  INSECURE_DEV=1 \
+  cargo run -p coderunner-server
+```
+
+`INSECURE_DEV=1` is required unless your kernel has Landlock (5.13+) —
+without it or a compatible kernel, the server refuses to start rather
+than silently running one sandboxing layer thinner. Never set it in
+production; see `deploy/k8s/deployment.yaml`'s commented-out override for
+where that decision belongs instead (fixing the node kernel).
+
+Then:
+
+```sh
+KEY=<the api_key from bootstrap-tenant>
+
+curl -s -X POST localhost:8080/v1/scripts \
+  -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -d '{"name":"greeter"}'
+# -> {"id": "<script_id>"}
+
+curl -s -X POST localhost:8080/v1/scripts/<script_id>/versions \
+  -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -d '{"source":"local p = ... return { greeting = \"hi \" .. (p.name or \"world\") }"}'
+
+curl -s -X POST localhost:8080/v1/scripts/<script_id>/run \
+  -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -d '{"payload":{"name":"nikos"}}'
+# -> {"run_id": "<run_id>"}
+
+curl -s localhost:8080/v1/runs/<run_id> -H "Authorization: Bearer $KEY"
+# -> {"status":"succeeded", ..., "result":{"greeting":"hi nikos"}, ...}
+```
+
+Scheduling a trigger instead of running manually:
+
+```sh
+curl -s -X POST localhost:8080/v1/scripts/<script_id>/triggers \
+  -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -d '{"kind":"interval","interval_ms":60000}'
+# or: {"kind":"cron","cron":"*/5 * * * *","timezone":"UTC"}
+```
+
+Webhooks: `POST /v1/scripts/{id}/webhooks` mints a token; `POST
+/hooks/{token}` (no auth — the token is the auth) fires the script with
+the request body as the payload.
+
+## The Luau-facing API
+
+```lua
+log.info(msg, fields?)   log.warn(...)   log.error(...)
+http.fetch(url, { method, headers, body, timeout_ms }) -> { status, headers, body }
+store.get(key) / store.set(key, value, ttl_ms?) / store.delete(key) / store.list(prefix)
+emit(topic, payload)   -- publishes to coderunner.events.{tenant}.{topic} if NATS is configured
+json.encode(v) / json.decode(s)
+return <value>  -- persisted as the run's result
+```
+
+No `io`, `os`, `package`, `debug`, `require` (explicitly stomped even
+though it's already inert with no backend configured), or `loadstring`
+(this one *isn't* inert by default — it actually compiles and executes
+arbitrary strings, which would reintroduce the Luau parser as
+attacker-reachable code inside the sandbox).
+
+## Verifying it
+
+```sh
+# Pure logic, no external services:
+cargo test -p coderunner-core -p coderunner-proto
+
+# Real hardened subprocess (rlimits/Landlock/seccomp actually applied):
+cargo test -p coderunner-runner
+
+# Real Postgres (docker compose up -d postgres first), single-threaded —
+# lease_pending_runs is deliberately global, so parallel tests in this
+# binary can lease each other's freshly-inserted rows:
+DATABASE_URL=postgres://postgres:dev@localhost:5432/coderunner \
+  cargo test -p coderunner-server -- --test-threads=1
+
+# Same, plus NATS (docker compose up -d), for the event-trigger and
+# emit() tests:
+DATABASE_URL=postgres://postgres:dev@localhost:5432/coderunner \
+  NATS_URL=nats://localhost:4222 \
+  cargo test -p coderunner-server -- --test-threads=1
+
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --check
+```
+
+103 tests total, all exercising real infrastructure where it matters
+(real Postgres, a real hardened worker subprocess, real NATS, one real
+outbound HTTPS request) rather than mocks — that's what caught the real
+bugs listed below.
+
+## Building the container image
+
+```sh
+docker build -t coderunner:latest .
+```
+
+Multi-stage; both binaries land in the same directory in the final image
+so `coderunner-server`'s runner-binary lookup (next to itself) needs no
+configuration. `rust:1.90-bookworm` builder stage needs `cmake` for the
+vendored Luau build (already in the Dockerfile).
+
+## Deploying
+
+`deploy/k8s/` — `kubectl apply -k deploy/k8s/`. No leader election: N
+replicas coordinate purely through Postgres `SKIP LOCKED` leasing, so it
+scales by changing `replicas`. Fill in `deploy/k8s/config.yaml`'s
+`coderunner-db` Secret and (if using event triggers) the `nats_url`
+ConfigMap key for your actual cluster — the checked-in versions are
+placeholders.
+
+Notable choices, all commented in-file:
+- Pod security context drops all capabilities, runs non-root,
+  `readOnlyRootFilesystem: true` (workers have no filesystem need at all;
+  the server writes nothing to disk either).
+- `NetworkPolicy` blocks egress to link-local (including the cloud
+  metadata endpoint) and RFC1918 ranges except the specific
+  Postgres/NATS service ports — defense in depth alongside the app-level
+  SSRF guard in `broker.rs`, in case that ever has a bug.
+- Graceful shutdown: SIGTERM flips `/readyz` to 503 immediately (so the
+  Service stops routing here), waits ~2s for that to propagate, lets
+  axum drain in-flight HTTP requests, then cancels the scheduler loops —
+  each finishes whatever tick is already in progress before actually
+  stopping, rather than aborting an in-flight run mid-execution.
+
+## Known limitations (not fixed, flagged deliberately rather than silently)
+
+- **`max_chain_depth` isn't enforced.** `emit()` can trigger another
+  script's Event trigger, which can `emit()` again — `RunLimits::
+  emit_budget` caps emits *within* one run, but nothing yet tracks depth
+  *across* runs, so a pathological trigger cycle (A triggers B triggers
+  A...) could loop indefinitely. Needs a `chain_depth` column threaded
+  through `insert_pending_run` and into the broker. See the doc comment
+  on `Broker::emit` in `crates/server/src/broker.rs`.
+- **NATS has no reconnect/backoff loop.** If the connection drops, the
+  event-consumer task exits and event-based triggers stop firing until
+  the process restarts. Cron, interval, and webhook triggers are
+  unaffected. Fine for v1; worth fixing before depending on NATS
+  event triggers for anything latency-sensitive.
+- **`mem_peak_bytes` is sampled once at the end of a run**, not tracked
+  at its true peak (which would need periodic sampling or an allocator
+  hook). Still far more useful than the alternative of not reporting it
+  at all, which is what an early version of this did — see
+  `crates/runner/src/vm.rs`.
+- **`overlap_policy` is only half-enforced.** `Skip` is wired up (won't
+  materialize a new run while a previous one for that trigger is still
+  `pending`/`leased`/`running`) and `max_concurrency` is enforced at
+  lease time for every script regardless of policy. `Queue` behaves the
+  same as the default today (both just wait on `max_concurrency`); `Allow`
+  is accepted and stored but doesn't yet do anything different from
+  `Skip` at materialization time — it should let runs stack instead of
+  skipping. The `max_concurrency` lease-time cap is also best-effort
+  under concurrent multi-node dispatch, not airtight (see the doc
+  comment on `PgStore::lease_pending_runs`): a true guarantee would need
+  a lock on the `scripts` row itself, which is real contention to pay
+  for a soft resource guard.
+- **No per-tenant resource quotas** (concurrent runs across all of a
+  tenant's scripts, runs/minute, CPU-seconds/day) — only the per-script
+  `max_concurrency` above.
+- **Log retention has no partitioning/cleanup job.** `run_logs` grows
+  unbounded; the architecture plan called for daily partitioning plus a
+  retention job, neither of which exists yet.
+- **`compose.yaml`/k8s manifests haven't been run against a live
+  Kubernetes cluster** (no cluster was available in the session this was
+  built in) — the YAML is hand-validated for syntax and the design
+  choices are load-bearing and explained, but treat the manifests as
+  reviewed-not-battle-tested until they've actually rolled out somewhere.
+  The **container image itself was built and run for real**, though:
+  `docker build` succeeded, and inside the running container —
+  `--network host` against the same dev Postgres/NATS as everything
+  else — `coderunner-runner compile` produced real bytecode and a full
+  create-script → add-version → manual-run → check-result round trip
+  through the HTTP API returned the correct computed result, with a
+  non-zero `mem_peak_bytes` confirming that fix too. That exercises the
+  same binaries the k8s manifests would run; it just doesn't exercise
+  the k8s scheduling/networking/RBAC layer around them.
