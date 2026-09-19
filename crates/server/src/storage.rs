@@ -513,16 +513,19 @@ impl PgStore {
         Ok(())
     }
 
+    /// `seq` is a plain identity column (see migrations/0002) — no
+    /// read-before-write, so this is a single O(1) insert regardless of
+    /// how many log lines a run has already produced. It used to compute
+    /// `coalesce((select max(seq)+1 from run_logs where run_id = $1), 1)`
+    /// per insert, which was O(n) per line (O(n^2) total for n lines in
+    /// one run) and raced under concurrent inserts for the same run.
     pub async fn append_run_log(&self, run_id: RunId, level: &str, message: &str) -> Result<()> {
-        sqlx::query(
-            "insert into run_logs (run_id, seq, level, message)
-             values ($1, coalesce((select max(seq) + 1 from run_logs where run_id = $1), 1), $2, $3)",
-        )
-        .bind(run_id)
-        .bind(level)
-        .bind(message)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query("insert into run_logs (run_id, level, message) values ($1, $2, $3)")
+            .bind(run_id)
+            .bind(level)
+            .bind(message)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

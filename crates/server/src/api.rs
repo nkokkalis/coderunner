@@ -236,7 +236,7 @@ async fn get_run_logs(
     }
     #[derive(Serialize, sqlx::FromRow)]
     struct LogLine {
-        seq: i32,
+        seq: i64, // bigint identity column since migrations/0002
         ts: chrono::DateTime<chrono::Utc>,
         level: String,
         message: String,

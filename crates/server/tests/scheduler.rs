@@ -448,6 +448,71 @@ async fn logs_are_persisted_during_dispatch() {
 }
 
 #[tokio::test]
+async fn log_lines_persist_in_the_order_they_were_logged() {
+    // Regression test: log persistence used to spawn an independent
+    // tokio task per line with no ordering guarantee between them, so
+    // whichever insert happened to reach Postgres first got the lowest
+    // seq — not necessarily the one logged first. StoringObserver now
+    // routes every line for a run through one single-consumer channel,
+    // which is what actually fixes this (a plain identity column on its
+    // own only fixes the O(n^2) query cost, not the ordering).
+    let store = store().await;
+    let script_id = fresh_script_with_source(
+        &store,
+        "for i = 1, 10 do log.info('line ' .. i) end return 1",
+    )
+    .await;
+    let script = store.get_script(script_id).await.unwrap();
+    let run_id = store
+        .insert_pending_run(
+            script.tenant_id,
+            script_id,
+            script.active_version_id.unwrap(),
+            None,
+            None,
+            serde_json::json!({}),
+            &format!("order-{}", Uuid::new_v4()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let sup = Supervisor::new(SupervisorConfig {
+        runner_bin: runner_bin_path(),
+        insecure_dev: true,
+        pool_size: 1,
+        watchdog_grace: Duration::from_secs(2),
+    });
+    let broker = Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default());
+    dispatcher_tick(&store, &sup, &broker, &cfg("node-a"))
+        .await
+        .unwrap();
+
+    // Poll rather than a fixed sleep: persistence happens on a background
+    // task independent of dispatcher_tick returning.
+    let mut messages = Vec::new();
+    for _ in 0..50 {
+        let rows: Vec<(String,)> =
+            sqlx::query_as("select message from run_logs where run_id = $1 order by seq")
+                .bind(run_id)
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        if rows.len() >= 10 {
+            messages = rows.into_iter().map(|(m,)| m).collect();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let expected: Vec<String> = (1..=10).map(|i| format!("line {i}")).collect();
+    assert_eq!(
+        messages, expected,
+        "log lines must persist in the order they were logged, not insertion-race order"
+    );
+}
+
+#[tokio::test]
 async fn reaper_tick_reclaims_expired_leases() {
     let store = store().await;
     let script_id = fresh_script_with_source(&store, "return 1").await;

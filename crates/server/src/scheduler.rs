@@ -38,28 +38,49 @@ pub struct SchedulerConfig {
 /// Persists log lines as the run streams them, rather than buffering
 /// everything until the run finishes — a long-running script's logs stay
 /// visible via `GET /v1/runs/{id}/logs` while it's still in flight.
+///
+/// One background task per run (not one per line, which an earlier
+/// version of this did) drains an unbounded channel and inserts
+/// sequentially, in the exact order lines were logged. That ordering is
+/// the actual reason for the channel, not just avoiding N spawned tasks:
+/// `run_logs.seq` is a plain identity column (migrations/0002) with no
+/// read-before-write, so nothing about the SQL itself preserves call
+/// order across *independent* inserts — if N lines each raced to the DB
+/// on their own connection, whichever happened to commit first would get
+/// the lowest seq, regardless of which was logged first. Routing them
+/// through one single-consumer queue is what makes seq order match
+/// logging order. `on_log` itself stays fire-and-forget (`send` on an
+/// unbounded channel never blocks); dropping the sender when the
+/// observer goes out of scope lets the writer task drain whatever's
+/// still queued and then exit on its own, so no explicit shutdown
+/// handshake is needed to avoid losing buffered lines.
 struct StoringObserver {
-    store: PgStore,
-    run_id: coderunner_core::RunId,
+    tx: tokio::sync::mpsc::UnboundedSender<(&'static str, String)>,
 }
+
+impl StoringObserver {
+    fn spawn(store: PgStore, run_id: coderunner_core::RunId) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(&'static str, String)>();
+        tokio::spawn(async move {
+            while let Some((level, message)) = rx.recv().await {
+                let _ = store.append_run_log(run_id, level, &message).await;
+            }
+        });
+        StoringObserver { tx }
+    }
+}
+
 impl RunObserver for StoringObserver {
     fn on_log(&mut self, level: coderunner_proto::LogLevel, message: &str) {
-        let store = self.store.clone();
-        let run_id = self.run_id;
         let level_str = match level {
             coderunner_proto::LogLevel::Info => "info",
             coderunner_proto::LogLevel::Warn => "warn",
             coderunner_proto::LogLevel::Error => "error",
         };
-        let message = message.to_string();
-        // Fire-and-forget: a dropped log line must never block or fail a
-        // run. Ordering (best-effort via seq = max+1 in storage.rs) can
-        // race under concurrent appends for the same run, which doesn't
-        // happen today (one worker per run) but is worth remembering if
-        // that ever changes.
-        tokio::spawn(async move {
-            let _ = store.append_run_log(run_id, level_str, &message).await;
-        });
+        // A closed receiver only happens if the writer task itself
+        // panicked; dropping the log line rather than the run is correct
+        // either way.
+        let _ = self.tx.send((level_str, message.to_string()));
     }
 }
 
@@ -267,10 +288,7 @@ async fn process_leased_run(
         ..Default::default()
     };
     let payload = serde_json::to_vec(&run.payload).unwrap_or_default();
-    let observer = StoringObserver {
-        store: store.clone(),
-        run_id: run.id,
-    };
+    let observer = StoringObserver::spawn(store.clone(), run.id);
     let broker = broker.clone();
 
     let outcome_result = supervisor
