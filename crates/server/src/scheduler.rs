@@ -262,6 +262,7 @@ async fn process_leased_run(
     metrics::histogram!("run_queue_delay_seconds").record(queue_delay.as_secs_f64());
 
     let Ok(version) = store.get_script_version(run.script_version_id).await else {
+        tracing::warn!("script version not found; failing run");
         return store
             .finish_run(
                 run.id,
@@ -274,6 +275,7 @@ async fn process_leased_run(
             .await;
     };
     let Ok(script) = store.get_script(run.script_id).await else {
+        tracing::warn!("script not found; failing run");
         return store
             .finish_run(
                 run.id,
@@ -368,6 +370,10 @@ fn record_run_metrics(status: &'static str, duration_ms: Option<u64>) {
     if let Some(ms) = duration_ms {
         metrics::histogram!("run_duration_seconds").record(ms as f64 / 1000.0);
     }
+    // Called from inside process_leased_run's span, so this carries its
+    // run_id/script_id fields in the structured (JSON) log output — the
+    // single log line to grep for "how did run X finish".
+    tracing::info!(status, duration_ms, "run finished");
 }
 
 pub async fn run_dispatcher_loop(

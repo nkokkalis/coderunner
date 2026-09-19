@@ -11,7 +11,7 @@ use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, Layer, Registry};
 
 /// Keeps the OTel tracer provider alive for the process lifetime — it
 /// stops exporting the moment it's dropped — and gives `main` a place to
@@ -37,9 +37,37 @@ impl TracingGuard {
 /// unset, this deployment gets structured logs on stdout only, same as
 /// every version of this service before OTel support existed — tracing
 /// stays fully optional, it just doesn't leave the process.
+///
+/// Logs are JSON by default — one object per line, the shape a
+/// container log pipeline (Fluent Bit, Loki, CloudWatch, ...) expects,
+/// with the active span's fields folded in via `with_current_span` so a
+/// log line and the span it was logged inside of (e.g. `run_id`) can be
+/// correlated without also going through a trace backend. Set
+/// `LOG_FORMAT=text` for a human-readable console during local dev.
 pub fn init_tracing(service_name: &str) -> anyhow::Result<TracingGuard> {
     let filter = EnvFilter::from_default_env();
-    let fmt_layer = tracing_subscriber::fmt::layer();
+
+    let json_logs = !std::env::var("LOG_FORMAT").is_ok_and(|v| v.eq_ignore_ascii_case("text"));
+    let fmt_layer: Box<dyn Layer<Registry> + Send + Sync> = if json_logs {
+        tracing_subscriber::fmt::layer()
+            .json()
+            .flatten_event(true)
+            .with_current_span(true)
+            // `with_span_list`, not just `with_current_span`, is what
+            // actually includes a span's *fields* (e.g. process_leased_run's
+            // run_id/script_id) in every log line emitted while it's
+            // entered — with_current_span alone only adds the span's name.
+            .with_span_list(true)
+            .boxed()
+    } else {
+        tracing_subscriber::fmt::layer().boxed()
+    };
+    // fmt_layer is applied directly to the bare `Registry` here (its
+    // boxed type is fixed to `Layer<Registry>`) — `filter` and the
+    // optional otel layer below are layered on *after*, since both are
+    // generic over whatever subscriber they're applied to and so don't
+    // care where in the stack they land.
+    let registry = tracing_subscriber::registry().with(fmt_layer);
 
     match std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
         Ok(endpoint) => {
@@ -56,11 +84,7 @@ pub fn init_tracing(service_name: &str) -> anyhow::Result<TracingGuard> {
             let tracer = provider.tracer(service_name.to_string());
             let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
 
-            tracing_subscriber::registry()
-                .with(filter)
-                .with(fmt_layer)
-                .with(otel_layer)
-                .try_init()?;
+            registry.with(filter).with(otel_layer).try_init()?;
 
             tracing::info!(%endpoint, "OTLP trace export enabled");
             Ok(TracingGuard {
@@ -68,10 +92,7 @@ pub fn init_tracing(service_name: &str) -> anyhow::Result<TracingGuard> {
             })
         }
         Err(_) => {
-            tracing_subscriber::registry()
-                .with(filter)
-                .with(fmt_layer)
-                .try_init()?;
+            registry.with(filter).try_init()?;
             Ok(TracingGuard { provider: None })
         }
     }
