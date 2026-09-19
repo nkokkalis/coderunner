@@ -275,3 +275,36 @@ async fn emit_publishes_to_the_tenant_scoped_subject_on_a_real_nats_server() {
     let payload: serde_json::Value = serde_json::from_slice(&received.payload).unwrap();
     assert_eq!(payload, serde_json::json!({"id": 7}));
 }
+
+#[tokio::test]
+async fn http_fetch_cannot_override_the_host_header() {
+    let (broker, store) = broker().await;
+    let script_id = fresh_script(&store).await;
+
+    let result = broker
+        .handle(
+            script_id,
+            CapReq::HttpFetch {
+                method: "GET".to_string(),
+                url: "https://httpbin.org/headers".to_string(),
+                headers: vec![("Host".to_string(), "evil.example.com".to_string())],
+                body: None,
+                timeout_ms: 5000,
+            },
+        )
+        .await;
+
+    match result {
+        CapResult::HttpFetch { status, body, .. } => {
+            assert_eq!(status, 200);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let host = v["headers"]["Host"].as_str().unwrap();
+            assert_eq!(
+                host, "httpbin.org",
+                "script-supplied Host header must be dropped, not forwarded"
+            );
+        }
+        CapResult::Error { message } => panic!("expected success, got: {message}"),
+        other => panic!("unexpected result: {other:?}"),
+    }
+}

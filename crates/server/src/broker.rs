@@ -193,6 +193,12 @@ impl Broker {
             let mut req = client.request(m, parsed.clone());
             let mut header_bytes = 0usize;
             for (k, v) in headers {
+                if is_request_header_denied(k) {
+                    // Silently dropped, not an error: a script setting a
+                    // denied header alongside legitimate ones shouldn't
+                    // fail the whole request over it.
+                    continue;
+                }
                 header_bytes += k.len() + v.len();
                 if header_bytes > MAX_HEADER_BYTES {
                     return Err(FetchError::HeadersTooLarge);
@@ -261,6 +267,23 @@ async fn read_capped(resp: reqwest::Response, max: usize) -> Result<Vec<u8>, Fet
         buf.extend_from_slice(&chunk);
     }
     Ok(buf)
+}
+
+/// Request headers a script may not set, silently dropped rather than
+/// erroring the whole request. `Host` is the important one: the plan
+/// explicitly called for "no Host override" — otherwise, even though the
+/// TCP connection is pinned to a validated-safe IP, a script could still
+/// send an arbitrary `Host:` value and reach a different virtual host
+/// behind a shared/reverse-proxied public target than the request URL's
+/// own hostname implies (a known technique against Host-based routing on
+/// the target side). `Content-Length`/`Transfer-Encoding` are left to
+/// reqwest to manage from the actual body so they can't be set
+/// inconsistently with what's actually sent.
+fn is_request_header_denied(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host" | "content-length" | "transfer-encoding"
+    )
 }
 
 fn is_hop_by_hop(name: &str) -> bool {

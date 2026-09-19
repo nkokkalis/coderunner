@@ -388,3 +388,34 @@ async fn health_and_ready_need_no_auth() {
         .unwrap();
     assert_eq!(ready.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn memory_bytes_above_the_worker_ceiling_is_rejected() {
+    let (app, _store, key) = test_app().await;
+    let over_limit = coderunner_core::MAX_MEMORY_BYTES + 1;
+    let resp = app
+        .oneshot(req(
+            "POST",
+            "/v1/scripts",
+            Some(&key),
+            Some(serde_json::json!({"name": "too-much-memory", "memory_bytes": over_limit})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn memory_bytes_at_the_worker_ceiling_is_accepted() {
+    let (app, _store, key) = test_app().await;
+    let resp = app
+        .oneshot(req(
+            "POST",
+            "/v1/scripts",
+            Some(&key),
+            Some(serde_json::json!({"name": "max-memory", "memory_bytes": coderunner_core::MAX_MEMORY_BYTES})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+}

@@ -6,13 +6,13 @@ use std::time::Instant;
 use coderunner_proto::{RunOutcome, RunStats, WorkerMsg};
 use coderunner_runner::{harden, ipc, vm};
 
-/// `RLIMIT_AS`/`RLIMIT_CPU` are set generously above the per-run limits a
-/// script actually gets (which mlua enforces precisely via
-/// `set_memory_limit`/the interrupt deadline) — these are the outer
-/// backstop, not the primary control. A worker handles many runs across
-/// its lifetime before being recycled, so the CPU rlimit in particular
-/// must cover the whole process lifetime, not one run.
-const WORKER_ADDRESS_SPACE_BYTES: u64 = 512 << 20; // 512 MiB
+/// `RLIMIT_CPU` is set generously above any single run's own timeout — a
+/// worker handles many runs across its lifetime before being recycled, so
+/// it has to cover the whole process lifetime, not one run.
+/// `RLIMIT_AS` uses `coderunner_core::MAX_MEMORY_BYTES` — the *actual*
+/// physical ceiling on any script's `memory_bytes`, not just an
+/// independent local number the API layer's own validation could drift
+/// away from (see that constant's doc comment).
 const WORKER_CPU_SECONDS: u64 = 3600; // supervisor recycles well before this
 
 fn main() {
@@ -77,7 +77,7 @@ fn require_landlock_or_exit(report: &harden::HardenReport, insecure_dev: bool) {
 /// runner" rule literally, not just in spirit.
 fn run_compile(insecure_dev: bool) {
     let report = match harden::harden(harden::HardenLimits {
-        address_space_bytes: WORKER_ADDRESS_SPACE_BYTES,
+        address_space_bytes: coderunner_core::MAX_MEMORY_BYTES as u64,
         cpu_seconds: 60,
     }) {
         Ok(r) => r,
@@ -140,7 +140,7 @@ fn run_serve(insecure_dev: bool) {
     let reader = ipc::spawn_reader(read_half);
 
     let report = match harden::harden(harden::HardenLimits {
-        address_space_bytes: WORKER_ADDRESS_SPACE_BYTES,
+        address_space_bytes: coderunner_core::MAX_MEMORY_BYTES as u64,
         cpu_seconds: WORKER_CPU_SECONDS,
     }) {
         Ok(r) => r,

@@ -81,12 +81,23 @@ async fn create_script(
     Json(req): Json<CreateScriptReq>,
 ) -> Result<impl IntoResponse, ApiError> {
     let defaults = RunLimits::default();
+    let requested_memory = req.memory_bytes.unwrap_or(defaults.memory_bytes);
+    if requested_memory > coderunner_core::MAX_MEMORY_BYTES {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "memory_bytes {requested_memory} exceeds the maximum of {} \
+                 (every worker process's actual RLIMIT_AS)",
+                coderunner_core::MAX_MEMORY_BYTES
+            ),
+        ));
+    }
     let limits = RunLimits {
         timeout_ms: req
             .timeout_ms
             .unwrap_or(defaults.timeout_ms)
             .clamp(1, 600_000),
-        memory_bytes: req.memory_bytes.unwrap_or(defaults.memory_bytes),
+        memory_bytes: requested_memory.max(1),
         ..defaults
     };
     let id = state

@@ -153,6 +153,17 @@ pub struct RunLimits {
     pub max_chain_depth: u32,
 }
 
+/// The real, physical ceiling on `RunLimits::memory_bytes`: every worker
+/// process gets exactly this much address space via `RLIMIT_AS`
+/// (`crates/runner/src/main.rs`), regardless of what any individual
+/// script's own `memory_bytes` says. A single shared constant so the API
+/// layer's validation and the worker's actual rlimit can't drift apart —
+/// they used to be two independent hardcoded numbers, which meant a
+/// script could be created with e.g. `memory_bytes: 2_000_000_000` and
+/// get no error until it actually ran and hit the real, silently lower
+/// ceiling.
+pub const MAX_MEMORY_BYTES: usize = 512 << 20; // 512 MiB
+
 impl Default for RunLimits {
     fn default() -> Self {
         RunLimits {
