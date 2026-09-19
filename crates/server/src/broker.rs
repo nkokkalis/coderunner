@@ -1,0 +1,247 @@
+//! The capability broker: services every `CapReq` a running script makes
+//! (`http.fetch`, `store.*`, `emit`). This is where all the policy that
+//! `coderunner-core::ssrf` only *describes* actually gets enforced — the
+//! worker has no network of its own, so this is the sole path anything a
+//! script does can reach the outside world through.
+//!
+//! `http.fetch` is the interesting one. reqwest's automatic redirect
+//! following does its own fresh DNS lookup for the redirect target,
+//! which would silently reopen the exact TOCTOU gap `pick_safe_ip`
+//! exists to close — so redirects are followed *manually* here, one hop
+//! at a time, each one re-resolved and re-validated exactly like the
+//! original request.
+
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use coderunner_core::ssrf::{self, HostPolicy, SsrfError};
+use coderunner_core::ScriptId;
+use coderunner_proto::{CapReq, CapResult};
+
+use crate::storage::PgStore;
+
+const MAX_REDIRECTS: u32 = 3;
+const MAX_RESPONSE_BYTES: usize = 5 << 20; // 5 MiB
+const MAX_HEADER_BYTES: usize = 64 << 10;
+
+#[derive(Clone)]
+pub struct Broker {
+    store: PgStore,
+    host_policy: HostPolicy,
+}
+
+impl Broker {
+    pub fn new(store: PgStore, host_policy: HostPolicy) -> Self {
+        Broker { store, host_policy }
+    }
+
+    pub async fn handle(&self, script_id: ScriptId, req: CapReq) -> CapResult {
+        match req {
+            CapReq::HttpFetch {
+                method,
+                url,
+                headers,
+                body,
+                timeout_ms,
+            } => match self.fetch(&method, &url, &headers, body, timeout_ms).await {
+                Ok(result) => result,
+                Err(e) => CapResult::Error {
+                    message: e.to_string(),
+                },
+            },
+            CapReq::KvGet { key } => match self.store.kv_get(script_id, &key).await {
+                Ok(value) => CapResult::KvGet {
+                    value: value.and_then(|v| serde_json::to_vec(&v).ok()),
+                },
+                Err(e) => CapResult::Error {
+                    message: e.to_string(),
+                },
+            },
+            CapReq::KvSet { key, value, ttl_ms } => {
+                let Ok(json) = serde_json::from_slice::<serde_json::Value>(&value) else {
+                    return CapResult::Error {
+                        message: "invalid JSON value".to_string(),
+                    };
+                };
+                let ttl_seconds = ttl_ms.map(|ms| (ms / 1000) as i64);
+                match self.store.kv_set(script_id, &key, json, ttl_seconds).await {
+                    Ok(()) => CapResult::KvSet,
+                    Err(e) => CapResult::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            CapReq::KvDelete { key } => match self.store.kv_delete(script_id, &key).await {
+                Ok(()) => CapResult::KvDelete,
+                Err(e) => CapResult::Error {
+                    message: e.to_string(),
+                },
+            },
+            CapReq::KvList { prefix } => match self.store.kv_list(script_id, &prefix).await {
+                Ok(keys) => CapResult::KvList { keys },
+                Err(e) => CapResult::Error {
+                    message: e.to_string(),
+                },
+            },
+            CapReq::Emit { topic, .. } => {
+                // Wired to the event bus in a later commit (webhooks/NATS).
+                // Not silently accepted: scripts that depend on emit
+                // actually fanning out should see a clear denial rather
+                // than believe it worked, until that's true.
+                CapResult::Error {
+                    message: format!("emit to {topic:?}: event bus not yet wired"),
+                }
+            }
+        }
+    }
+
+    async fn fetch(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<Vec<u8>>,
+        timeout_ms: u64,
+    ) -> Result<CapResult, FetchError> {
+        let mut current_url = url.to_string();
+        let mut redirects_left = MAX_REDIRECTS;
+        let timeout = Duration::from_millis(timeout_ms.min(30_000));
+
+        loop {
+            let parsed = reqwest::Url::parse(&current_url).map_err(|_| FetchError::InvalidUrl)?;
+            ssrf::validate_scheme(parsed.scheme()).map_err(FetchError::Ssrf)?;
+            let host = parsed.host_str().ok_or(FetchError::InvalidUrl)?;
+            self.host_policy
+                .check_host(host)
+                .map_err(FetchError::Ssrf)?;
+            let port = parsed
+                .port_or_known_default()
+                .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+
+            let candidates = tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|e| FetchError::Dns(e.to_string()))?
+                .map(|s| s.ip())
+                .collect::<Vec<IpAddr>>();
+            let safe_ip = ssrf::pick_safe_ip(&candidates).map_err(FetchError::Ssrf)?;
+
+            let client = reqwest::Client::builder()
+                .resolve(host, SocketAddr::new(safe_ip, port))
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(timeout)
+                .build()
+                .map_err(|e| FetchError::Client(e.to_string()))?;
+
+            let m = reqwest::Method::from_bytes(method.as_bytes())
+                .map_err(|_| FetchError::InvalidMethod)?;
+            let mut req = client.request(m, parsed.clone());
+            let mut header_bytes = 0usize;
+            for (k, v) in headers {
+                header_bytes += k.len() + v.len();
+                if header_bytes > MAX_HEADER_BYTES {
+                    return Err(FetchError::HeadersTooLarge);
+                }
+                req = req.header(k, v);
+            }
+            if let Some(b) = &body {
+                req = req.body(b.clone());
+            }
+
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| FetchError::Request(e.to_string()))?;
+            let status = resp.status();
+
+            if status.is_redirection() {
+                if redirects_left == 0 {
+                    return Err(FetchError::TooManyRedirects);
+                }
+                let location = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or(FetchError::InvalidRedirect)?;
+                current_url = parsed
+                    .join(location)
+                    .map_err(|_| FetchError::InvalidRedirect)?
+                    .to_string();
+                redirects_left -= 1;
+                continue;
+            }
+
+            let resp_headers: Vec<(String, String)> = resp
+                .headers()
+                .iter()
+                .filter(|(name, _)| !is_hop_by_hop(name.as_str()))
+                .map(|(k, v)| {
+                    (
+                        k.to_string(),
+                        String::from_utf8_lossy(v.as_bytes()).to_string(),
+                    )
+                })
+                .collect();
+
+            let body_bytes = read_capped(resp, MAX_RESPONSE_BYTES).await?;
+
+            return Ok(CapResult::HttpFetch {
+                status: status.as_u16(),
+                headers: resp_headers,
+                body: body_bytes,
+            });
+        }
+    }
+}
+
+async fn read_capped(resp: reqwest::Response, max: usize) -> Result<Vec<u8>, FetchError> {
+    use futures::StreamExt;
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| FetchError::Request(e.to_string()))?;
+        if buf.len() + chunk.len() > max {
+            return Err(FetchError::ResponseTooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn is_hop_by_hop(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "set-cookie"
+    )
+}
+
+#[derive(Debug, thiserror::Error)]
+enum FetchError {
+    #[error("invalid URL")]
+    InvalidUrl,
+    #[error("invalid HTTP method")]
+    InvalidMethod,
+    #[error(transparent)]
+    Ssrf(#[from] SsrfError),
+    #[error("DNS resolution failed: {0}")]
+    Dns(String),
+    #[error("failed to build HTTP client: {0}")]
+    Client(String),
+    #[error("request failed: {0}")]
+    Request(String),
+    #[error("too many redirects")]
+    TooManyRedirects,
+    #[error("invalid redirect")]
+    InvalidRedirect,
+    #[error("request headers exceed {MAX_HEADER_BYTES} bytes")]
+    HeadersTooLarge,
+    #[error("response exceeds {MAX_RESPONSE_BYTES} bytes")]
+    ResponseTooLarge,
+}

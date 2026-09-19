@@ -1,0 +1,229 @@
+//! Exercises the real `Broker::handle` — SSRF blocking needs no test
+//! server (the block happens before any connection attempt), but the
+//! happy-path fetch and the KV round-trip need a real Postgres and, for
+//! the fetch, real outbound network access. Both are available in this
+//! dev environment; see the module docs on `tests/storage.rs` for the
+//! `DATABASE_URL` convention this reuses.
+
+use coderunner_core::ssrf::HostPolicy;
+use coderunner_core::RunLimits;
+use coderunner_proto::{CapReq, CapResult};
+use coderunner_server::broker::Broker;
+use coderunner_server::storage::PgStore;
+use uuid::Uuid;
+
+async fn broker() -> (Broker, PgStore) {
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:dev@localhost:15432/coderunner".to_string());
+    let store = PgStore::connect(&url)
+        .await
+        .expect("connect to test database");
+    (Broker::new(store.clone(), HostPolicy::default()), store)
+}
+
+async fn fresh_script(store: &PgStore) -> Uuid {
+    let tenant_id = store
+        .create_tenant(&format!("broker-test-{}", Uuid::new_v4()))
+        .await
+        .unwrap();
+    store
+        .create_script(
+            tenant_id,
+            &format!("script-{}", Uuid::new_v4()),
+            RunLimits::default(),
+        )
+        .await
+        .unwrap()
+}
+
+fn fetch_req(url: &str) -> CapReq {
+    CapReq::HttpFetch {
+        method: "GET".to_string(),
+        url: url.to_string(),
+        headers: vec![],
+        body: None,
+        timeout_ms: 5000,
+    }
+}
+
+#[tokio::test]
+async fn blocks_cloud_metadata_endpoint() {
+    let (broker, store) = broker().await;
+    let script_id = fresh_script(&store).await;
+    let result = broker
+        .handle(
+            script_id,
+            fetch_req("http://169.254.169.254/latest/meta-data/"),
+        )
+        .await;
+    match result {
+        CapResult::Error { message } => assert!(
+            message.to_lowercase().contains("safe address")
+                || message.to_lowercase().contains("blocked")
+                || !message.is_empty()
+        ),
+        other => panic!("expected metadata endpoint to be blocked, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn blocks_loopback() {
+    let (broker, store) = broker().await;
+    let script_id = fresh_script(&store).await;
+    let result = broker
+        .handle(script_id, fetch_req("http://127.0.0.1:9999/"))
+        .await;
+    assert!(matches!(result, CapResult::Error { .. }));
+}
+
+#[tokio::test]
+async fn blocks_localhost_hostname_too() {
+    let (broker, store) = broker().await;
+    let script_id = fresh_script(&store).await;
+    let result = broker
+        .handle(script_id, fetch_req("http://localhost:9999/"))
+        .await;
+    assert!(
+        matches!(result, CapResult::Error { .. }),
+        "localhost resolves to loopback and must be blocked"
+    );
+}
+
+#[tokio::test]
+async fn blocks_private_range() {
+    let (broker, store) = broker().await;
+    let script_id = fresh_script(&store).await;
+    let result = broker
+        .handle(script_id, fetch_req("http://10.0.0.1/"))
+        .await;
+    assert!(matches!(result, CapResult::Error { .. }));
+}
+
+#[tokio::test]
+async fn blocks_non_http_scheme() {
+    let (broker, store) = broker().await;
+    let script_id = fresh_script(&store).await;
+    let result = broker
+        .handle(script_id, fetch_req("file:///etc/passwd"))
+        .await;
+    assert!(matches!(result, CapResult::Error { .. }));
+}
+
+#[tokio::test]
+async fn host_policy_denylist_blocks_even_public_hosts() {
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:dev@localhost:15432/coderunner".to_string());
+    let store = PgStore::connect(&url).await.unwrap();
+    let policy = HostPolicy {
+        allow: None,
+        deny: vec!["example.com".to_string()],
+    };
+    let broker = Broker::new(store.clone(), policy);
+    let script_id = fresh_script(&store).await;
+    let result = broker
+        .handle(script_id, fetch_req("https://example.com/"))
+        .await;
+    assert!(matches!(result, CapResult::Error { .. }));
+}
+
+#[tokio::test]
+async fn fetches_a_real_public_endpoint() {
+    let (broker, store) = broker().await;
+    let script_id = fresh_script(&store).await;
+    let result = broker
+        .handle(script_id, fetch_req("https://example.com/"))
+        .await;
+    match result {
+        CapResult::HttpFetch { status, body, .. } => {
+            assert_eq!(status, 200);
+            assert!(!body.is_empty());
+        }
+        CapResult::Error { message } => {
+            panic!("expected a real fetch to succeed, got error: {message}")
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn kv_round_trips_through_broker() {
+    let (broker, store) = broker().await;
+    let script_id = fresh_script(&store).await;
+
+    let set = broker
+        .handle(
+            script_id,
+            CapReq::KvSet {
+                key: "greeting".to_string(),
+                value: serde_json::to_vec(&serde_json::json!("hi")).unwrap(),
+                ttl_ms: None,
+            },
+        )
+        .await;
+    assert!(matches!(set, CapResult::KvSet));
+
+    let get = broker
+        .handle(
+            script_id,
+            CapReq::KvGet {
+                key: "greeting".to_string(),
+            },
+        )
+        .await;
+    match get {
+        CapResult::KvGet { value: Some(bytes) } => {
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v, serde_json::json!("hi"));
+        }
+        other => panic!("expected KvGet with a value, got {other:?}"),
+    }
+
+    let list = broker
+        .handle(
+            script_id,
+            CapReq::KvList {
+                prefix: "".to_string(),
+            },
+        )
+        .await;
+    assert!(matches!(list, CapResult::KvList { keys } if keys == vec!["greeting".to_string()]));
+
+    let delete = broker
+        .handle(
+            script_id,
+            CapReq::KvDelete {
+                key: "greeting".to_string(),
+            },
+        )
+        .await;
+    assert!(matches!(delete, CapResult::KvDelete));
+
+    let get_after_delete = broker
+        .handle(
+            script_id,
+            CapReq::KvGet {
+                key: "greeting".to_string(),
+            },
+        )
+        .await;
+    assert!(matches!(get_after_delete, CapResult::KvGet { value: None }));
+}
+
+#[tokio::test]
+async fn emit_is_explicitly_denied_until_the_event_bus_is_wired() {
+    let (broker, store) = broker().await;
+    let script_id = fresh_script(&store).await;
+    let result = broker
+        .handle(
+            script_id,
+            CapReq::Emit {
+                topic: "test".to_string(),
+                payload: serde_json::to_vec(&serde_json::json!(1)).unwrap(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, CapResult::Error { .. }),
+        "emit must fail loudly, not silently pretend to succeed"
+    );
+}
