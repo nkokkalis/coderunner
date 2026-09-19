@@ -259,7 +259,16 @@ struct CreateTriggerReq {
     cron: Option<String>,
     timezone: Option<String>,
     interval_ms: Option<i64>,
-    event_source: Option<String>,
+    /// For `kind: "event"` only. The full NATS subject (`event_source`
+    /// in storage) is always derived server-side as
+    /// `coderunner.events.{authenticated_tenant_id}.{topic}` — the exact
+    /// convention `Broker::emit` publishes under — rather than accepting
+    /// a caller-supplied subject string directly. A tenant that could
+    /// set an arbitrary `event_source` could subscribe to (and receive)
+    /// another tenant's events by guessing or otherwise learning their
+    /// tenant id; deriving it here means that's structurally impossible
+    /// rather than resting on tenant ids being hard to guess.
+    topic: Option<String>,
     #[serde(default)]
     misfire_policy: MisfirePolicyReq,
     #[serde(default)]
@@ -337,6 +346,19 @@ async fn create_trigger(
         TriggerKind::Manual => unreachable!(),
     };
 
+    let event_source = match kind {
+        TriggerKind::Event => {
+            let Some(topic) = &req.topic else {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "event triggers require topic".to_string(),
+                ));
+            };
+            Some(format!("coderunner.events.{tenant_id}.{topic}"))
+        }
+        _ => None,
+    };
+
     let misfire = match req.misfire_policy {
         MisfirePolicyReq::Skip => MisfirePolicy::Skip,
         MisfirePolicyReq::BackfillOne => MisfirePolicy::BackfillOne,
@@ -356,7 +378,7 @@ async fn create_trigger(
             req.cron.as_deref(),
             req.timezone.as_deref(),
             req.interval_ms,
-            req.event_source.as_deref(),
+            event_source.as_deref(),
             misfire,
             overlap,
             Some(next_run_at),

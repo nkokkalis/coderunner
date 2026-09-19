@@ -314,6 +314,80 @@ async fn interval_trigger_requires_interval_ms() {
 }
 
 #[tokio::test]
+async fn event_trigger_source_is_derived_from_the_authenticated_tenant() {
+    // Regression test: event_source used to be an arbitrary caller-
+    // supplied string, so nothing stopped a tenant from subscribing an
+    // Event trigger to another tenant's subject namespace (isolation
+    // rested entirely on tenant ids being hard to guess). Now the API
+    // only accepts a `topic` and derives the full tenant-scoped subject
+    // itself, the same way Broker::emit does when publishing.
+    let (app, _store, key) = test_app().await;
+    let create = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/scripts",
+            Some(&key),
+            Some(serde_json::json!({"name": "s"})),
+        ))
+        .await
+        .unwrap();
+    let id = body_json(create).await["id"].as_str().unwrap().to_string();
+    let script = body_json(
+        app.clone()
+            .oneshot(req("GET", &format!("/v1/scripts/{id}"), Some(&key), None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let tenant_id = script["tenant_id"].as_str().unwrap().to_string();
+
+    let missing_topic = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/v1/scripts/{id}/triggers"),
+            Some(&key),
+            Some(serde_json::json!({"kind": "event"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing_topic.status(), StatusCode::BAD_REQUEST);
+
+    // Even if a caller tries to smuggle an event_source directly, only
+    // `topic` is part of the request schema — unknown fields are just
+    // ignored by serde's default behavior, not honored.
+    let created = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/v1/scripts/{id}/triggers"),
+            Some(&key),
+            Some(serde_json::json!({"kind": "event", "topic": "orders.created", "event_source": "coderunner.events.someone-elses-tenant.orders.created"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    let triggers = body_json(
+        app.oneshot(req(
+            "GET",
+            &format!("/v1/scripts/{id}/triggers"),
+            Some(&key),
+            None,
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    let event_source = triggers[0]["event_source"].as_str().unwrap();
+    assert_eq!(
+        event_source,
+        format!("coderunner.events.{tenant_id}.orders.created")
+    );
+}
+
+#[tokio::test]
 async fn webhook_ingress_accepts_valid_token_and_rejects_unknown() {
     let (app, _store, key) = test_app().await;
     let create = app

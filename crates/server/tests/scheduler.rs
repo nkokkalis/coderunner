@@ -41,7 +41,16 @@ fn cfg(node_id: &str) -> SchedulerConfig {
         node_id: node_id.to_string(),
         materializer_batch: 100,
         misfire_backfill_cap: 10,
-        dispatcher_batch: 100,
+        // Generous, not 100: this dev database is shared and long-lived
+        // across a whole session's worth of test runs (lease_pending_runs
+        // is deliberately global, per its own doc comment), so pending
+        // rows accumulate — observed 94 and climbing. order by run_at
+        // means older leftover rows sort first, so a tight batch limit
+        // can silently starve a test's own just-inserted rows out of the
+        // leased batch. Caught this exact way: a concurrency-proving test
+        // flaked with workers_spawned()==1 instead of >=2 once accumulated
+        // cruft pushed past the old limit of 100.
+        dispatcher_batch: 100_000,
         lease_seconds: 30,
         reaper_batch: 100,
     }
