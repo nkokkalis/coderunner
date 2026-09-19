@@ -1,0 +1,13 @@
+{{- if .Values.nats.url }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "coderunner.name" . }}-config
+  labels:
+    {{- include "coderunner.labels" . | nindent 4 }}
+data:
+  # Delete this key (unset nats.url in values) to run without
+  # event-based triggers — cron, interval, and webhook triggers all
+  # work with no NATS at all.
+  nats_url: {{ .Values.nats.url | quote }}
+{{- end }}

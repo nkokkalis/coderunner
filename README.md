@@ -151,12 +151,26 @@ vendored Luau build (already in the Dockerfile).
 
 ## Deploying
 
-`deploy/k8s/` — `kubectl apply -k deploy/k8s/`. No leader election: N
-replicas coordinate purely through Postgres `SKIP LOCKED` leasing, so it
-scales by changing `replicas`. Fill in `deploy/k8s/config.yaml`'s
-`coderunner-db` Secret and (if using event triggers) the `nats_url`
-ConfigMap key for your actual cluster — the checked-in versions are
-placeholders.
+Two equivalent options, same manifests underneath:
+
+- `deploy/k8s/` — `kubectl apply -k deploy/k8s/`. Fill in
+  `deploy/k8s/config.yaml`'s `coderunner-db` Secret and (if using event
+  triggers) the `nats_url` ConfigMap key for your actual cluster — the
+  checked-in versions are placeholders.
+- `deploy/helm/coderunner/` — `helm install coderunner
+  deploy/helm/coderunner/ --set database.url=postgres://...`. See that
+  chart's `values.yaml` for every knob (image, replica count, worker
+  pool size, resource limits, `database.existingSecret` to point at a
+  Secret managed outside the chart, `nats.url`, autoscaling/PDB/
+  NetworkPolicy toggles). `helm lint`/`helm template` were both run
+  against it, including with `autoscaling.enabled=false`,
+  `networkPolicy.enabled=false`, and `database.existingSecret` set, to
+  confirm each toggle actually removes/rewires the resource it's meant
+  to — not yet installed against a live cluster (see the limitations
+  section below).
+
+No leader election either way: N replicas coordinate purely through
+Postgres `SKIP LOCKED` leasing, so it scales by changing `replicas`.
 
 Notable choices, all commented in-file:
 - Pod security context drops all capabilities, runs non-root,
@@ -236,11 +250,16 @@ Notable choices, all commented in-file:
 - **Log retention has no partitioning/cleanup job.** `run_logs` grows
   unbounded; the architecture plan called for daily partitioning plus a
   retention job, neither of which exists yet.
-- **`compose.yaml`/k8s manifests haven't been run against a live
-  Kubernetes cluster** (no cluster was available in the session this was
-  built in) — the YAML is hand-validated for syntax and the design
-  choices are load-bearing and explained, but treat the manifests as
-  reviewed-not-battle-tested until they've actually rolled out somewhere.
+- **`compose.yaml`/k8s manifests/Helm chart haven't been run against a
+  live Kubernetes cluster** (no cluster was available in the session
+  this was built in) — the raw manifests are hand-validated for syntax,
+  and the Helm chart was verified with `helm lint` and `helm template`
+  across several value combinations (default, `autoscaling.enabled=
+  false`, `networkPolicy.enabled=false`, `database.existingSecret` set)
+  to confirm the rendered YAML is well-formed and each toggle actually
+  changes what it's supposed to. The design choices are load-bearing
+  and explained in both, but treat them as reviewed-not-battle-tested
+  until they've actually rolled out somewhere.
   The **container image itself was built and run for real**, though:
   `docker build` succeeded, and inside the running container —
   `--network host` against the same dev Postgres/NATS as everything

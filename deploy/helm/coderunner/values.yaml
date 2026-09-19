@@ -1,0 +1,104 @@
+image:
+  repository: coderunner
+  tag: latest
+  pullPolicy: IfNotPresent
+
+replicaCount: 3
+
+# No leader election: N replicas coordinate purely through Postgres
+# SKIP LOCKED leasing (see README.md), so this is the only knob that
+# controls capacity besides workerPoolSize below.
+service:
+  type: ClusterIP
+  port: 80
+
+serviceAccount:
+  create: true
+  name: ""
+  automountServiceAccountToken: false
+
+# Per-pod worker pool size (WORKER_POOL_SIZE env var) — how many
+# sandboxed coderunner-runner processes each server pod spawns.
+workerPoolSize: 4
+
+# Must exceed the largest RunLimits.timeout_ms in use, or in-flight
+# runs get hard-killed and requeued instead of completing during a
+# rolling update / scale-down. terminationGracePeriodSeconds below is
+# derived from this (+10s headroom) unless overridden.
+terminationGraceSeconds: 30
+
+database:
+  # Set to reference an existing Secret (created outside this chart,
+  # e.g. by External Secrets Operator) instead of the placeholder
+  # Secret this chart can create.
+  existingSecret: ""
+  existingSecretKey: url
+  # Only used when existingSecret is empty. Committing a real password
+  # here is a placeholder for local/dev use only.
+  url: "postgres://coderunner:CHANGEME@postgres.postgres-system.svc.cluster.local:5432/coderunner"
+
+nats:
+  # Event-based (NATS) triggers are optional: cron, interval, and
+  # webhook triggers all work with this unset.
+  url: "nats://nats.nats-system.svc.cluster.local:4222"
+
+resources:
+  requests:
+    cpu: "500m"
+    memory: "512Mi"
+  limits:
+    memory: "1Gi" # no CPU limit: let it burst under the node's own scheduling
+
+# Landlock needs a 5.13+ kernel; not guaranteed across every managed
+# k8s node pool. coderunner-server refuses to start without Landlock
+# unless this is set — prefer fixing the node kernel over reaching for
+# this escape hatch.
+insecureDev: false
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 20
+  targetCPUUtilizationPercentage: 70
+  scaleDownStabilizationWindowSeconds: 120
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+
+networkPolicy:
+  enabled: true
+  # Namespaces Postgres/NATS live in, for the egress allow rules below.
+  # Leave a field blank to skip that specific in-cluster egress rule
+  # (e.g. if Postgres is an external managed service reachable only
+  # through the general internet-egress rule).
+  postgresNamespace: postgres-system
+  natsNamespace: nats-system
+  # Everything scripts reach via http.fetch is necessarily broad (that's
+  # what the app-level per-tenant HostPolicy allow/deny list in
+  # broker.rs is for) — what must never be reachable is link-local
+  # (cloud metadata lives there) and RFC1918/ULA ranges, excluded below.
+  egressDeniedCidrs:
+    - 169.254.0.0/16
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 127.0.0.0/8
+
+metrics:
+  port: 8080
+  path: /metrics

@@ -1,0 +1,102 @@
+{{/*
+Runs coderunner-server (which spawns the sandboxed coderunner-runner
+workers itself, in-pod — see the architecture plan's "pooled sandboxed
+worker processes" decision). No leader election: N replicas coordinate
+purely through Postgres SKIP LOCKED leasing, so this scales by just
+changing replicaCount / autoscaling.
+*/}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "coderunner.name" . }}
+  labels:
+    {{- include "coderunner.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "coderunner.selectorLabels" . | nindent 6 }}
+  # An in-flight run survives a rolling update (the reaper on another pod
+  # picks it up once its lease expires), so there's no need for the
+  # conservatism of a Recreate strategy — but maxUnavailable: 0 still
+  # keeps full capacity through the rollout.
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        {{- include "coderunner.selectorLabels" . | nindent 8 }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.metrics.port | quote }}
+        prometheus.io/path: {{ .Values.metrics.path | quote }}
+    spec:
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      serviceAccountName: {{ include "coderunner.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ add .Values.terminationGraceSeconds 10 }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: coderunner
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.metrics.port }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          env:
+            - name: BIND_ADDR
+              value: "0.0.0.0:{{ .Values.metrics.port }}"
+            - name: WORKER_POOL_SIZE
+              value: {{ .Values.workerPoolSize | quote }}
+            - name: TERMINATION_GRACE_SECONDS
+              value: {{ .Values.terminationGraceSeconds | quote }}
+            {{- if .Values.insecureDev }}
+            - name: INSECURE_DEV
+              value: "1"
+            {{- end }}
+            - name: NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "coderunner.databaseSecretName" . }}
+                  key: {{ include "coderunner.databaseSecretKey" . }}
+            {{- if .Values.nats.url }}
+            - name: NATS_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "coderunner.name" . }}-config
+                  key: nats_url
+                  optional: true # event triggers are optional; cron/interval/webhooks work without NATS
+            {{- end }}
+          # No emptyDir/writable paths mounted: workers write nothing to
+          # disk (Landlock denies it anyway) and the server itself is
+          # stateless besides its Postgres connection.
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              # Give the Service's endpoint informer time to stop routing
+              # here before SIGTERM starts the drain sequence in main.rs
+              # (which itself also waits ~2s after the signal for the
+              # same reason, belt and suspenders across two layers).
+              # `sleep` needs k8s 1.29+; on an older cluster replace with
+              # `exec: {command: ["sleep", "5"]}`.
+              sleep:
+                seconds: 5

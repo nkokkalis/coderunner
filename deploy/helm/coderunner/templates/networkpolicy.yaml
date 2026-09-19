@@ -1,0 +1,80 @@
+{{/*
+Defense in depth alongside the app-level SSRF guard in broker.rs
+(coderunner-core::ssrf, resolve-then-pin-the-IP): even if that guard
+somehow had a bug, egress from these pods to link-local/metadata and
+other private ranges is blocked at the CNI layer too. NetworkPolicy
+enforcement depends on your CNI (Calico/Cilium/etc — not all providers
+enforce it, check yours).
+*/}}
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "coderunner.name" . }}
+  labels:
+    {{- include "coderunner.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "coderunner.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Tighten to your ingress controller's namespace/labels in production;
+    # left open cluster-wide here since that varies a lot by cluster.
+    - from:
+        - namespaceSelector: {}
+      ports:
+        - port: {{ .Values.metrics.port }}
+          protocol: TCP
+  egress:
+    # DNS
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    {{- if .Values.networkPolicy.postgresNamespace }}
+    # Postgres — adjust to match how you deploy it; drop this (clear
+    # postgresNamespace) if it's external and reachable only through the
+    # general internet-egress rule below.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.postgresNamespace }}
+      ports:
+        - port: 5432
+          protocol: TCP
+    {{- end }}
+    {{- if and .Values.networkPolicy.natsNamespace .Values.nats.url }}
+    # NATS — same caveat as Postgres above.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.natsNamespace }}
+      ports:
+        - port: 4222
+          protocol: TCP
+    {{- end }}
+    # General internet for http.fetch — this is what scripts actually
+    # reach through the capability broker, so it can't be a fixed
+    # allowlist here (that's what the *app-level* per-tenant HostPolicy
+    # allow/deny list in broker.rs is for). What it must never include:
+    # link-local (metadata endpoints live here), and the RFC1918/ULA
+    # ranges — those are excluded outright since nothing legitimate for
+    # a script to fetch lives there, and it's exactly where a DNS-
+    # rebinding or resolver bug would try to send traffic.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- toYaml .Values.networkPolicy.egressDeniedCidrs | nindent 14 }}
+      ports:
+        - port: 80
+          protocol: TCP
+        - port: 443
+          protocol: TCP
+{{- end }}
