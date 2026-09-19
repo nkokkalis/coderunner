@@ -206,6 +206,33 @@ Notable choices, all commented in-file:
 - **No per-tenant resource quotas** (concurrent runs across all of a
   tenant's scripts, runs/minute, CPU-seconds/day) — only the per-script
   `max_concurrency` above.
+- **Per-run budgets (`http_budget`, `kv_ops_budget`, `log_bytes`,
+  `emit_budget`) are enforced only inside the worker** (`crates/runner/
+  src/vm.rs`), not re-checked by the supervisor/broker on the host side.
+  The design doc is explicit that the worker's own enforcement can't be
+  trusted on its own ("never trust the worker — it runs hostile code
+  in-process"): a bug in the worker's Rust-side counting (not the Luau
+  sandbox itself) would go uncaught, since nothing on the host side
+  independently tracks how many `CapReq`s a given run has sent. Fixing
+  this means threading the same limits into `Broker` and rejecting a
+  capability request once a run's count exceeds them, independent of
+  what the worker itself believes it has enforced.
+- **No rate limiting** on the HTTP API, webhook ingress (`POST
+  /hooks/{token}`), or `http.fetch` egress per tenant. A malicious or
+  buggy client can call any endpoint (or a script can call
+  `http.fetch`) as fast as the process allows; only the per-run
+  `http_budget` count above bounds a single run, not sustained rate
+  across runs or across a tenant's scripts.
+- **`ssrf::HostPolicy` (per-tenant host allow/deny list) exists and is
+  tested but is never actually configured per tenant** — every call
+  site (`crates/server/src/main.rs`) constructs the broker with
+  `HostPolicy::default()`, a single process-wide policy applied
+  identically to every tenant. The private-IP/metadata-IP/loopback
+  blocking that policy also does is real and active; what's missing is
+  per-tenant customization (e.g. a tenant explicitly allow-listing a
+  specific internal host). Needs a `host_policy` column or table read
+  per-tenant before constructing (or parameterizing) the broker's SSRF
+  check.
 - **Log retention has no partitioning/cleanup job.** `run_logs` grows
   unbounded; the architecture plan called for daily partitioning plus a
   retention job, neither of which exists yet.
