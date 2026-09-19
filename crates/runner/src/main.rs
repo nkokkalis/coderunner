@@ -1,13 +1,10 @@
-mod harden;
-mod ipc;
-mod vm;
-
 use std::io::{Read, Write};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
 
 use coderunner_proto::{RunOutcome, RunStats, WorkerMsg};
+use coderunner_runner::{harden, ipc, vm};
 
 /// `RLIMIT_AS`/`RLIMIT_CPU` are set generously above the per-run limits a
 /// script actually gets (which mlua enforces precisely via
