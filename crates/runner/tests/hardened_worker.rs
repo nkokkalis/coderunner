@@ -102,7 +102,7 @@ fn recv(sock: &mut UnixStream) -> std::io::Result<WorkerMsg> {
 }
 
 fn compile(src: &str) -> Vec<u8> {
-    mlua::Compiler::new().compile(src).expect("compile")
+    mlua::chunk::Compiler::new().compile(src).expect("compile")
 }
 
 fn run_to_finish(

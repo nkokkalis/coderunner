@@ -94,7 +94,7 @@ fn run_compile(insecure_dev: bool) {
         std::process::exit(1);
     }
 
-    match mlua::Compiler::new().compile(&source) {
+    match mlua::chunk::Compiler::new().compile(&source) {
         Ok(bytecode) => {
             if std::io::stdout().write_all(&bytecode).is_err() {
                 std::process::exit(1);

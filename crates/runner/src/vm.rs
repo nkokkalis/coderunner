@@ -163,7 +163,7 @@ fn run_inner(
         let lua_payload: Value = lua.to_value(&payload_value)?;
         let chunk = lua
             .load(bytecode)
-            .set_mode(mlua::ChunkMode::Binary)
+            .set_mode(mlua::chunk::ChunkMode::Binary)
             .set_name("script");
         Ok(chunk.call(lua_payload))
     });
@@ -466,7 +466,7 @@ fn install_host_api<'scope>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mlua::Compiler;
+    use mlua::chunk::Compiler;
 
     struct MockBroker {
         http_response: Option<CapResult>,
