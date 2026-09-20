@@ -493,6 +493,61 @@ fn record_run_metrics(status: &'static str, duration_ms: Option<u64>) {
     tracing::info!(status, duration_ms, "run finished");
 }
 
+pub async fn run_dispatcher_loop(
+    store: PgStore,
+    supervisor: Arc<Supervisor>,
+    broker: Broker,
+    cfg: SchedulerConfig,
+    interval: Duration,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    while !shutdown.is_cancelled() {
+        match dispatcher_tick(&store, &supervisor, &broker, &cfg).await {
+            Ok(n) if n > 0 => tracing::debug!(runs_dispatched = n, "dispatcher tick"),
+            Ok(_) => {}
+            Err(e) => tracing::error!(error = %e, "dispatcher tick failed"),
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = shutdown.cancelled() => break,
+        }
+    }
+}
+
+pub async fn reaper_tick(store: &PgStore, cfg: &SchedulerConfig) -> Result<i64, StoreError> {
+    let reaped = store.reap_expired_leases(cfg.reaper_batch).await?;
+    if reaped > 0 {
+        metrics::counter!("lease_expired_total").increment(reaped as u64);
+    }
+    Ok(reaped)
+}
+
+pub async fn run_reaper_loop(
+    store: PgStore,
+    cfg: SchedulerConfig,
+    interval: Duration,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    while !shutdown.is_cancelled() {
+        match reaper_tick(&store, &cfg).await {
+            Ok(n) if n > 0 => tracing::info!(reaped = n, "reaper tick"),
+            Ok(_) => {}
+            Err(e) => tracing::error!(error = %e, "reaper tick failed"),
+        }
+        // Piggybacking the pending_runs gauge on the reaper's own cadence
+        // rather than a fourth loop: it's a queue-depth signal, not
+        // something that needs to be fresher than every ~10s.
+        match store.count_pending_runs().await {
+            Ok(n) => metrics::gauge!("pending_runs").set(n as f64),
+            Err(e) => tracing::warn!(error = %e, "failed to read pending_runs count"),
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = shutdown.cancelled() => break,
+        }
+    }
+}
+
 #[cfg(test)]
 mod host_budget_tests {
     use super::*;
@@ -584,60 +639,5 @@ mod host_budget_tests {
         observer.on_log(LogLevel::Info, "!");
 
         assert_eq!(observer.inner.0, vec!["hello".to_string()]);
-    }
-}
-
-pub async fn run_dispatcher_loop(
-    store: PgStore,
-    supervisor: Arc<Supervisor>,
-    broker: Broker,
-    cfg: SchedulerConfig,
-    interval: Duration,
-    shutdown: tokio_util::sync::CancellationToken,
-) {
-    while !shutdown.is_cancelled() {
-        match dispatcher_tick(&store, &supervisor, &broker, &cfg).await {
-            Ok(n) if n > 0 => tracing::debug!(runs_dispatched = n, "dispatcher tick"),
-            Ok(_) => {}
-            Err(e) => tracing::error!(error = %e, "dispatcher tick failed"),
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(interval) => {}
-            _ = shutdown.cancelled() => break,
-        }
-    }
-}
-
-pub async fn reaper_tick(store: &PgStore, cfg: &SchedulerConfig) -> Result<i64, StoreError> {
-    let reaped = store.reap_expired_leases(cfg.reaper_batch).await?;
-    if reaped > 0 {
-        metrics::counter!("lease_expired_total").increment(reaped as u64);
-    }
-    Ok(reaped)
-}
-
-pub async fn run_reaper_loop(
-    store: PgStore,
-    cfg: SchedulerConfig,
-    interval: Duration,
-    shutdown: tokio_util::sync::CancellationToken,
-) {
-    while !shutdown.is_cancelled() {
-        match reaper_tick(&store, &cfg).await {
-            Ok(n) if n > 0 => tracing::info!(reaped = n, "reaper tick"),
-            Ok(_) => {}
-            Err(e) => tracing::error!(error = %e, "reaper tick failed"),
-        }
-        // Piggybacking the pending_runs gauge on the reaper's own cadence
-        // rather than a fourth loop: it's a queue-depth signal, not
-        // something that needs to be fresher than every ~10s.
-        match store.count_pending_runs().await {
-            Ok(n) => metrics::gauge!("pending_runs").set(n as f64),
-            Err(e) => tracing::warn!(error = %e, "failed to read pending_runs count"),
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(interval) => {}
-            _ = shutdown.cancelled() => break,
-        }
     }
 }
