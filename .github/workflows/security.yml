@@ -46,51 +46,44 @@ jobs:
 
   trivy-repo:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      security-events: write
     steps:
       - uses: actions/checkout@v4
       # Filesystem scan: vulnerable dependencies (belt-and-suspenders
       # alongside cargo-deny above, which only sees the Rust graph) plus
       # any secrets/misconfigurations Trivy's own rules catch across the
-      # whole repo, not just Cargo.lock.
+      # whole repo, not just Cargo.lock. Plain table output + exit-code,
+      # not SARIF-to-the-Security-tab: this repo is private and GitHub
+      # Advanced Security (required for code scanning / SARIF upload on
+      # a private repo) isn't purchased on this account -- confirmed via
+      # `gh api repos/.../code-scanning/alerts` returning "Code scanning
+      # is not enabled" and the upload attempt itself failing 403
+      # "Resource not accessible by integration". The table format in
+      # the job log plus a real exit code is what actually gates this
+      # job either way.
       - name: Trivy filesystem scan
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
-          format: sarif
-          output: trivy-fs.sarif
           severity: CRITICAL,HIGH
-      - uses: github/codeql-action/upload-sarif@v3
-        if: always()
-        with:
-          sarif_file: trivy-fs.sarif
+          exit-code: "1"
 
   trivy-config:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      security-events: write
     steps:
       - uses: actions/checkout@v4
       # Config scan: Dockerfile and Kubernetes/Helm manifests against
       # Trivy's built-in misconfiguration rules (e.g. missing
       # USER/resource limits) -- independent of kube-linter below, which
-      # checks a different, Kubernetes-specific rule set.
+      # checks a different, Kubernetes-specific rule set. Same SARIF/
+      # Advanced-Security caveat as trivy-repo above.
       - name: Trivy config scan
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: config
           scan-ref: .
-          format: sarif
-          output: trivy-config.sarif
           severity: CRITICAL,HIGH
-      - uses: github/codeql-action/upload-sarif@v3
-        if: always()
-        with:
-          sarif_file: trivy-config.sarif
+          exit-code: "1"
 
   kube-linter:
     runs-on: ubuntu-latest

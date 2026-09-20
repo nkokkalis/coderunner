@@ -26,7 +26,6 @@ jobs:
       contents: read
       packages: write
       id-token: write # keyless cosign signing via GitHub OIDC, no stored key/secret
-      security-events: write
     outputs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
@@ -81,21 +80,20 @@ jobs:
           format: cyclonedx
           output: sbom.cdx.json
 
-      # Report step: CRITICAL+HIGH, always uploaded to the Security tab,
-      # never fails the build by itself.
+      # Report step: CRITICAL+HIGH, printed as a table in the job log,
+      # never fails the build by itself. Not SARIF-to-the-Security-tab:
+      # this repo is private and GitHub Advanced Security (required for
+      # code scanning / SARIF upload on a private repo) isn't purchased
+      # on this account -- confirmed via `gh api repos/.../code-scanning
+      # /alerts` returning "Code scanning is not enabled" and the upload
+      # attempt itself failing 403 "Resource not accessible by
+      # integration". The job log is the report surface here.
       - name: Scan built image (report)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: image
           image-ref: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}@${{ steps.push.outputs.digest }}
-          format: sarif
-          output: trivy-image.sarif
           severity: CRITICAL,HIGH
-
-      - uses: github/codeql-action/upload-sarif@v3
-        if: always()
-        with:
-          sarif_file: trivy-image.sarif
 
       # Gate step: a second, separate scan restricted to CRITICAL only,
       # this one allowed to fail the job. Split from the report step
