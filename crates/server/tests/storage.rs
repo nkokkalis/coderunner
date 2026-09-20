@@ -115,6 +115,7 @@ async fn run_insert_is_idempotent_on_key() {
             version_id,
             None,
             None,
+            0,
             serde_json::json!({}),
             &key,
         )
@@ -129,6 +130,7 @@ async fn run_insert_is_idempotent_on_key() {
             version_id,
             None,
             None,
+            0,
             serde_json::json!({}),
             &key,
         )
@@ -157,6 +159,7 @@ async fn lease_pending_runs_transitions_status_and_is_exclusive() {
             version_id,
             None,
             None,
+            0,
             serde_json::json!({}),
             &key,
         )
@@ -212,6 +215,7 @@ async fn lease_pending_runs_respects_max_concurrency() {
             version_id,
             None,
             None,
+            0,
             serde_json::json!({}),
             &format!("mc-a-{}", Uuid::new_v4()),
         )
@@ -225,6 +229,7 @@ async fn lease_pending_runs_respects_max_concurrency() {
             version_id,
             None,
             None,
+            0,
             serde_json::json!({}),
             &format!("mc-b-{}", Uuid::new_v4()),
         )
@@ -296,6 +301,7 @@ async fn reap_expired_leases_requeues_and_kills_past_max_attempts() {
             version_id,
             None,
             None,
+            0,
             serde_json::json!({}),
             &key,
         )

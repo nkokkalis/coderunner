@@ -19,6 +19,8 @@ use futures::StreamExt;
 
 use crate::storage::PgStore;
 
+const CHAIN_DEPTH_HEADER: &str = "X-Coderunner-Chain-Depth";
+
 #[derive(Clone)]
 pub struct EventSourceConfig {
     pub nats_url: String,
@@ -102,6 +104,12 @@ pub async fn run_event_loop(
 async fn handle_message(store: &PgStore, message: &async_nats::jetstream::Message) {
     let subject = message.subject.to_string();
     let seq = message.info().ok().map(|i| i.stream_sequence);
+    let chain_depth = message
+        .headers
+        .as_ref()
+        .and_then(|headers| headers.get(CHAIN_DEPTH_HEADER))
+        .and_then(|value| value.as_str().parse::<u32>().ok())
+        .unwrap_or(0);
 
     let triggers = match store.list_event_triggers_by_source(&subject).await {
         Ok(t) => t,
@@ -144,6 +152,7 @@ async fn handle_message(store: &PgStore, message: &async_nats::jetstream::Messag
                 version_id,
                 Some(trigger.id),
                 None,
+                chain_depth,
                 payload.clone(),
                 &key,
             )

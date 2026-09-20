@@ -354,13 +354,14 @@ impl PgStore {
         script_version_id: ScriptVersionId,
         trigger_id: Option<TriggerId>,
         scheduled_for: Option<DateTime<Utc>>,
+        chain_depth: u32,
         payload: serde_json::Value,
         idempotency_key: &str,
     ) -> Result<Option<RunId>> {
         let row = sqlx::query(
             "insert into runs
-                (tenant_id, script_id, script_version_id, trigger_id, scheduled_for, payload, idempotency_key)
-             values ($1, $2, $3, $4, $5, $6, $7)
+               (tenant_id, script_id, script_version_id, trigger_id, scheduled_for, chain_depth, payload, idempotency_key)
+             values ($1, $2, $3, $4, $5, $6, $7, $8)
              on conflict (idempotency_key) do nothing
              returning id",
         )
@@ -369,6 +370,7 @@ impl PgStore {
         .bind(script_version_id)
         .bind(trigger_id)
         .bind(scheduled_for)
+        .bind(chain_depth as i32)
         .bind(payload)
         .bind(idempotency_key)
         .fetch_optional(&self.pool)
@@ -378,7 +380,7 @@ impl PgStore {
 
     pub async fn get_run(&self, id: RunId) -> Result<Run> {
         let row = sqlx::query(
-            "select id, tenant_id, script_id, script_version_id, trigger_id, status::text,
+            "select id, tenant_id, script_id, script_version_id, trigger_id, chain_depth, status::text,
                     scheduled_for, run_at, attempt, payload, idempotency_key,
                     started_at, finished_at, duration_ms, mem_peak_bytes, result, error
              from runs where id = $1",
@@ -392,7 +394,7 @@ impl PgStore {
 
     pub async fn list_runs(&self, script_id: ScriptId, limit: i64) -> Result<Vec<Run>> {
         let rows = sqlx::query(
-            "select id, tenant_id, script_id, script_version_id, trigger_id, status::text,
+            "select id, tenant_id, script_id, script_version_id, trigger_id, chain_depth, status::text,
                     scheduled_for, run_at, attempt, payload, idempotency_key,
                     started_at, finished_at, duration_ms, mem_peak_bytes, result, error
              from runs where script_id = $1 order by run_at desc limit $2",
@@ -467,7 +469,7 @@ impl PgStore {
                     lease_expires_at = now() + make_interval(secs => $2)
              from due where runs.id = due.id
              returning runs.id, runs.tenant_id, runs.script_id, runs.script_version_id, runs.trigger_id,
-                       runs.status::text, runs.scheduled_for, runs.run_at, runs.attempt, runs.payload,
+                       runs.chain_depth, runs.status::text, runs.scheduled_for, runs.run_at, runs.attempt, runs.payload,
                        runs.idempotency_key, runs.started_at, runs.finished_at, runs.duration_ms,
                        runs.mem_peak_bytes, runs.result, runs.error",
         )
@@ -772,6 +774,7 @@ fn run_from_row(row: &sqlx::postgres::PgRow) -> Run {
         script_id: row.get("script_id"),
         script_version_id: row.get("script_version_id"),
         trigger_id: row.get("trigger_id"),
+        chain_depth: row.get::<i32, _>("chain_depth") as u32,
         status: parse_run_status(row.get::<String, _>("status").as_str()),
         scheduled_for: row.get("scheduled_for"),
         run_at: row.get("run_at"),

@@ -302,13 +302,6 @@ See `SECURITY.md` for the vulnerability reporting process.
 
 ## Known limitations (not fixed, flagged deliberately rather than silently)
 
-- **`max_chain_depth` isn't enforced.** `emit()` can trigger another
-  script's Event trigger, which can `emit()` again — `RunLimits::
-  emit_budget` caps emits *within* one run, but nothing yet tracks depth
-  *across* runs, so a pathological trigger cycle (A triggers B triggers
-  A...) could loop indefinitely. Needs a `chain_depth` column threaded
-  through `insert_pending_run` and into the broker. See the doc comment
-  on `Broker::emit` in `crates/server/src/broker.rs`.
 - **NATS has no reconnect/backoff loop.** If the connection drops, the
   event-consumer task exits and event-based triggers stop firing until
   the process restarts. Cron, interval, and webhook triggers are
@@ -334,17 +327,6 @@ See `SECURITY.md` for the vulnerability reporting process.
 - **No per-tenant resource quotas** (concurrent runs across all of a
   tenant's scripts, runs/minute, CPU-seconds/day) — only the per-script
   `max_concurrency` above.
-- **Per-run budgets (`http_budget`, `kv_ops_budget`, `log_bytes`,
-  `emit_budget`) are enforced only inside the worker** (`crates/runner/
-  src/vm.rs`), not re-checked by the supervisor/broker on the host side.
-  The design doc is explicit that the worker's own enforcement can't be
-  trusted on its own ("never trust the worker — it runs hostile code
-  in-process"): a bug in the worker's Rust-side counting (not the Luau
-  sandbox itself) would go uncaught, since nothing on the host side
-  independently tracks how many `CapReq`s a given run has sent. Fixing
-  this means threading the same limits into `Broker` and rejecting a
-  capability request once a run's count exceeds them, independent of
-  what the worker itself believes it has enforced.
 - **No rate limiting** on the HTTP API, webhook ingress (`POST
   /hooks/{token}`), or `http.fetch` egress per tenant. A malicious or
   buggy client can call any endpoint (or a script can call

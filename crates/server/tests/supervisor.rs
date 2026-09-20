@@ -85,9 +85,9 @@ async fn runs_a_trivial_script_end_to_end() {
                 limits: RunLimits::default(),
             },
             NullObserver,
-            |sid, req| {
+            |req| {
                 let broker = broker.clone();
-                async move { broker.handle(sid, req).await }
+                async move { broker.handle(script_id, 0, req).await }
             },
         )
         .await
@@ -122,9 +122,9 @@ async fn worker_is_reused_from_the_idle_pool() {
                     limits: RunLimits::default(),
                 },
                 NullObserver,
-                |sid, req| {
+                |req| {
                     let broker = broker.clone();
-                    async move { broker.handle(sid, req).await }
+                    async move { broker.handle(script_id, 0, req).await }
                 },
             )
             .await
@@ -157,9 +157,9 @@ async fn capability_calls_go_through_the_real_broker_ssrf_guard() {
                 limits: RunLimits::default(),
             },
             NullObserver,
-            |sid, req| {
+            |req| {
                 let broker = broker.clone();
-                async move { broker.handle(sid, req).await }
+                async move { broker.handle(script_id, 0, req).await }
             },
         )
         .await
@@ -217,9 +217,9 @@ async fn logs_are_delivered_to_the_observer() {
                 limits: RunLimits::default(),
             },
             observer,
-            |sid, req| {
+            |req| {
                 let broker = broker.clone();
-                async move { broker.handle(sid, req).await }
+                async move { broker.handle(script_id, 0, req).await }
             },
         )
         .await
@@ -268,7 +268,7 @@ async fn watchdog_kills_a_worker_stuck_in_a_host_call() {
                 limits,
             },
             NullObserver,
-            |_sid, _req| async { std::future::pending::<coderunner_proto::CapResult>().await },
+            |_req| async { std::future::pending::<coderunner_proto::CapResult>().await },
         )
         .await
         .unwrap();
@@ -299,9 +299,9 @@ async fn watchdog_kills_a_worker_stuck_in_a_host_call() {
                 limits: RunLimits::default(),
             },
             NullObserver,
-            |sid, req| {
+            |req| {
                 let broker = broker.clone();
-                async move { broker.handle(sid, req).await }
+                async move { broker.handle(script_id, 0, req).await }
             },
         )
         .await
@@ -350,9 +350,9 @@ async fn pool_size_bounds_concurrent_worker_spawning() {
                     limits: RunLimits::default(),
                 },
                 NullObserver,
-                move |sid, req| {
+                move |req| {
                     let broker = broker.clone();
-                    async move { broker.handle(sid, req).await }
+                    async move { broker.handle(script_id, 0, req).await }
                 },
             )
             .await

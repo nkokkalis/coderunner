@@ -20,6 +20,7 @@ use std::time::Duration;
 use chrono::Utc;
 use coderunner_core::schedule::{scheduled_idempotency_key, Cadence};
 use coderunner_core::{RunStatus, TriggerKind};
+use coderunner_proto::{CapReq, CapResult, LogLevel};
 
 use crate::broker::Broker;
 use crate::storage::{PgStore, StoreError};
@@ -71,16 +72,99 @@ impl StoringObserver {
 }
 
 impl RunObserver for StoringObserver {
-    fn on_log(&mut self, level: coderunner_proto::LogLevel, message: &str) {
+    fn on_log(&mut self, level: LogLevel, message: &str) {
         let level_str = match level {
-            coderunner_proto::LogLevel::Info => "info",
-            coderunner_proto::LogLevel::Warn => "warn",
-            coderunner_proto::LogLevel::Error => "error",
+            LogLevel::Info => "info",
+            LogLevel::Warn => "warn",
+            LogLevel::Error => "error",
         };
         // A closed receiver only happens if the writer task itself
         // panicked; dropping the log line rather than the run is correct
         // either way.
         let _ = self.tx.send((level_str, message.to_string()));
+    }
+}
+
+struct HostBudgetObserver<O> {
+    inner: O,
+    remaining_log_bytes: usize,
+}
+
+impl<O> HostBudgetObserver<O> {
+    fn new(inner: O, log_bytes: usize) -> Self {
+        HostBudgetObserver {
+            inner,
+            remaining_log_bytes: log_bytes,
+        }
+    }
+}
+
+impl<O: RunObserver> RunObserver for HostBudgetObserver<O> {
+    fn on_log(&mut self, level: LogLevel, message: &str) {
+        if message.len() > self.remaining_log_bytes {
+            self.remaining_log_bytes = 0;
+            return;
+        }
+        self.remaining_log_bytes -= message.len();
+        self.inner.on_log(level, message);
+    }
+}
+
+struct HostBudgetState {
+    http_calls: u32,
+    kv_ops: u32,
+    emits: u32,
+    chain_depth: u32,
+    limits: coderunner_core::RunLimits,
+}
+
+impl HostBudgetState {
+    fn new(limits: coderunner_core::RunLimits, chain_depth: u32) -> Self {
+        HostBudgetState {
+            http_calls: 0,
+            kv_ops: 0,
+            emits: 0,
+            chain_depth,
+            limits,
+        }
+    }
+
+    fn charge(&mut self, req: &CapReq) -> Option<CapResult> {
+        match req {
+            CapReq::HttpFetch { .. } => {
+                if self.http_calls >= self.limits.http_budget {
+                    return Some(CapResult::Error {
+                        message: "http budget exceeded".to_string(),
+                    });
+                }
+                self.http_calls += 1;
+            }
+            CapReq::KvGet { .. }
+            | CapReq::KvSet { .. }
+            | CapReq::KvDelete { .. }
+            | CapReq::KvList { .. } => {
+                if self.kv_ops >= self.limits.kv_ops_budget {
+                    return Some(CapResult::Error {
+                        message: "kv ops budget exceeded".to_string(),
+                    });
+                }
+                self.kv_ops += 1;
+            }
+            CapReq::Emit { .. } => {
+                if self.emits >= self.limits.emit_budget {
+                    return Some(CapResult::Error {
+                        message: "emit budget exceeded".to_string(),
+                    });
+                }
+                if self.chain_depth >= self.limits.max_chain_depth {
+                    return Some(CapResult::Error {
+                        message: "max chain depth exceeded".to_string(),
+                    });
+                }
+                self.emits += 1;
+            }
+        }
+        None
     }
 }
 
@@ -169,6 +253,7 @@ pub async fn materializer_tick(
                     version_id,
                     Some(trigger.id),
                     Some(*occurrence),
+                    0,
                     serde_json::json!({}),
                     &key,
                 )
@@ -288,16 +373,42 @@ async fn process_leased_run(
             .await;
     };
 
-    store.mark_run_started(run.id).await?;
-
     let limits = coderunner_core::RunLimits {
         timeout_ms: script.timeout_ms as u64,
         memory_bytes: script.memory_bytes as usize,
         ..Default::default()
     };
+    if run.chain_depth > limits.max_chain_depth {
+        tracing::warn!(
+            chain_depth = run.chain_depth,
+            max_chain_depth = limits.max_chain_depth,
+            "run chain depth exceeds configured limit; failing run before execution"
+        );
+        return store
+            .finish_run(
+                run.id,
+                RunStatus::Failed,
+                None,
+                None,
+                None,
+                Some("event chain depth exceeded"),
+            )
+            .await;
+    }
+
+    store.mark_run_started(run.id).await?;
+
     let payload = serde_json::to_vec(&run.payload).unwrap_or_default();
-    let observer = StoringObserver::spawn(store.clone(), run.id);
+    let observer = HostBudgetObserver::new(
+        StoringObserver::spawn(store.clone(), run.id),
+        limits.log_bytes,
+    );
     let broker = broker.clone();
+    let chain_depth = run.chain_depth;
+    let budget = Arc::new(std::sync::Mutex::new(HostBudgetState::new(
+        limits,
+        chain_depth,
+    )));
 
     let outcome_result = supervisor
         .run(
@@ -309,9 +420,15 @@ async fn process_leased_run(
                 limits,
             },
             observer,
-            move |sid, req| {
+            move |req| {
                 let broker = broker.clone();
-                async move { broker.handle(sid, req).await }
+                let budget = budget.clone();
+                async move {
+                    if let Some(result) = budget.lock().unwrap().charge(&req) {
+                        return result;
+                    }
+                    broker.handle(run.script_id, chain_depth, req).await
+                }
             },
         )
         .await;
@@ -374,6 +491,100 @@ fn record_run_metrics(status: &'static str, duration_ms: Option<u64>) {
     // run_id/script_id fields in the structured (JSON) log output — the
     // single log line to grep for "how did run X finish".
     tracing::info!(status, duration_ms, "run finished");
+}
+
+#[cfg(test)]
+mod host_budget_tests {
+    use super::*;
+
+    #[test]
+    fn host_budget_denies_capability_requests_once_exhausted() {
+        let limits = coderunner_core::RunLimits {
+            http_budget: 1,
+            kv_ops_budget: 1,
+            emit_budget: 1,
+            ..Default::default()
+        };
+        let mut state = HostBudgetState::new(limits, 0);
+
+        assert!(state
+            .charge(&CapReq::HttpFetch {
+                method: "GET".to_string(),
+                url: "https://example.com".to_string(),
+                headers: vec![],
+                body: None,
+                timeout_ms: 1000,
+            })
+            .is_none());
+        assert!(matches!(
+            state.charge(&CapReq::HttpFetch {
+                method: "GET".to_string(),
+                url: "https://example.com".to_string(),
+                headers: vec![],
+                body: None,
+                timeout_ms: 1000,
+            }),
+            Some(CapResult::Error { message }) if message == "http budget exceeded"
+        ));
+
+        assert!(state
+            .charge(&CapReq::KvGet {
+                key: "k".to_string()
+            })
+            .is_none());
+        assert!(matches!(
+            state.charge(&CapReq::KvList {
+                prefix: "".to_string()
+            }),
+            Some(CapResult::Error { message }) if message == "kv ops budget exceeded"
+        ));
+
+        assert!(state
+            .charge(&CapReq::Emit {
+                topic: "topic".to_string(),
+                payload: vec![],
+            })
+            .is_none());
+        assert!(matches!(
+            state.charge(&CapReq::Emit {
+                topic: "topic".to_string(),
+                payload: vec![],
+            }),
+            Some(CapResult::Error { message }) if message == "emit budget exceeded"
+        ));
+    }
+
+    #[test]
+    fn host_budget_blocks_emit_past_chain_depth_limit() {
+        let limits = coderunner_core::RunLimits {
+            max_chain_depth: 2,
+            ..Default::default()
+        };
+        let mut state = HostBudgetState::new(limits, 2);
+        assert!(matches!(
+            state.charge(&CapReq::Emit {
+                topic: "topic".to_string(),
+                payload: vec![],
+            }),
+            Some(CapResult::Error { message }) if message == "max chain depth exceeded"
+        ));
+    }
+
+    #[test]
+    fn host_budget_observer_caps_forwarded_log_bytes() {
+        struct Collector(Vec<String>);
+        impl RunObserver for Collector {
+            fn on_log(&mut self, _level: LogLevel, message: &str) {
+                self.0.push(message.to_string());
+            }
+        }
+
+        let mut observer = HostBudgetObserver::new(Collector(Vec::new()), 5);
+        observer.on_log(LogLevel::Info, "hello");
+        observer.on_log(LogLevel::Info, "!");
+
+        assert_eq!(observer.inner.0, vec!["hello".to_string()]);
+    }
 }
 
 pub async fn run_dispatcher_loop(

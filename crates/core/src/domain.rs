@@ -126,6 +126,7 @@ pub struct Run {
     pub script_id: ScriptId,
     pub script_version_id: ScriptVersionId,
     pub trigger_id: Option<TriggerId>,
+    pub chain_depth: u32,
     pub status: RunStatus,
     pub scheduled_for: Option<DateTime<Utc>>,
     pub run_at: DateTime<Utc>,

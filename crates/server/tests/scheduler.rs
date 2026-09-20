@@ -282,6 +282,7 @@ async fn dispatcher_runs_a_leased_run_to_completion() {
             version_id,
             None,
             None,
+            0,
             serde_json::json!({"n": 9}),
             &format!("disp-{}", Uuid::new_v4()),
         )
@@ -338,6 +339,7 @@ async fn dispatcher_tick_actually_runs_a_batch_concurrently() {
                 script.active_version_id.unwrap(),
                 None,
                 None,
+                0,
                 serde_json::json!({}),
                 &format!("concurrent-{}", Uuid::new_v4()),
             )
@@ -381,6 +383,7 @@ async fn dispatcher_records_a_script_failure_not_a_crash() {
             script.active_version_id.unwrap(),
             None,
             None,
+            0,
             serde_json::json!({}),
             &format!("fail-{}", Uuid::new_v4()),
         )
@@ -417,6 +420,7 @@ async fn logs_are_persisted_during_dispatch() {
             script.active_version_id.unwrap(),
             None,
             None,
+            0,
             serde_json::json!({}),
             &format!("logtest-{}", Uuid::new_v4()),
         )
@@ -470,6 +474,7 @@ async fn log_lines_persist_in_the_order_they_were_logged() {
             script.active_version_id.unwrap(),
             None,
             None,
+            0,
             serde_json::json!({}),
             &format!("order-{}", Uuid::new_v4()),
         )
@@ -524,6 +529,7 @@ async fn reaper_tick_reclaims_expired_leases() {
             script.active_version_id.unwrap(),
             None,
             None,
+            0,
             serde_json::json!({}),
             &format!("reap-{}", Uuid::new_v4()),
         )
@@ -539,4 +545,61 @@ async fn reaper_tick_reclaims_expired_leases() {
     assert!(reaped >= 1);
     let run = store.get_run(run_id).await.unwrap();
     assert_eq!(run.status, RunStatus::Pending);
+}
+
+#[tokio::test]
+async fn dispatcher_fails_a_run_whose_chain_depth_is_already_over_limit() {
+    let store = store().await;
+    let tenant_id = store
+        .create_tenant(&format!("sched-test-{}", Uuid::new_v4()))
+        .await
+        .unwrap();
+    let script_id = store
+        .create_script(
+            tenant_id,
+            &format!("script-{}", Uuid::new_v4()),
+            RunLimits::default(),
+        )
+        .await
+        .unwrap();
+    let version_id = store
+        .create_script_version(
+            script_id,
+            "return 1",
+            &coderunner_server::storage::sha256(b"return 1"),
+            &[1],
+            1,
+        )
+        .await
+        .unwrap();
+    let run_id = store
+        .insert_pending_run(
+            tenant_id,
+            script_id,
+            version_id,
+            None,
+            None,
+            coderunner_core::RunLimits::default().max_chain_depth + 1,
+            serde_json::json!({}),
+            &format!("deep-{}", Uuid::new_v4()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let sup = Supervisor::new(SupervisorConfig {
+        runner_bin: PathBuf::from("/bin/false"),
+        insecure_dev: true,
+        pool_size: 1,
+        watchdog_grace: Duration::from_secs(2),
+    });
+    let broker = Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default());
+
+    dispatcher_tick(&store, &sup, &broker, &cfg("node-a"))
+        .await
+        .unwrap();
+
+    let run = store.get_run(run_id).await.unwrap();
+    assert_eq!(run.status, RunStatus::Failed);
+    assert_eq!(run.error.as_deref(), Some("event chain depth exceeded"));
 }
