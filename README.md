@@ -4,11 +4,12 @@ Runs user-submitted Luau scripts, sandboxed, on a schedule (cron
 expression or fixed interval) or on an event (an inbound webhook, or a
 NATS JetStream message).
 
-Full design rationale lives in the architecture plan this was built from —
-ask whoever ran this session for it, or see the commit history, which
-mirrors the plan's milestones one-for-one and documents every real bug
-found along the way (there were several; each is called out in its
-commit message, not swept under the rug).
+Full design rationale lives in `docs/architecture.md`, the original
+planning document this was built from — see its own header for how it's
+diverged since. The commit history mirrors the plan's milestones
+one-for-one and documents every real bug found along the way (there were
+several; each is called out in its commit message, not swept under the
+rug).
 
 ## How it's isolated
 
