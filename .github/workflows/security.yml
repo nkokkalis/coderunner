@@ -98,7 +98,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
       - name: Render Helm chart
         run: helm template deploy/helm/coderunner > /tmp/rendered.yaml
       - name: kube-linter (Helm output)
