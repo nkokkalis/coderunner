@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# A second push to the same PR cancels the in-flight run for the first —
+# no point burning minutes testing a commit that's already superseded.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # Real Postgres, real NATS JetStream — this project's test suite is
+  # written against real infrastructure, not mocks (see README's
+  # Verifying it section), and CI runs the exact same suite the same way.
+  DATABASE_URL: postgres://postgres:dev@localhost:5432/coderunner
+  NATS_URL: nats://localhost:4222
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: dev
+          POSTGRES_DB: coderunner
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # The `services:` block can't override a container's command, and
+      # JetStream needs `-js` on the NATS server's own command line — so
+      # it's started by hand instead of as a service container, same
+      # image and flag compose.yaml uses for local dev.
+      - name: Start NATS (JetStream)
+        run: docker run -d --name nats -p 4222:4222 nats:2-alpine -js
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # cmake is needed to build mlua's vendored Luau (see Dockerfile);
+      # ubuntu-latest runners don't ship it by default.
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake
+
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo build
+        run: cargo build --workspace
+
+      # --test-threads=1: lease_pending_runs is deliberately global (not
+      # scoped per test — see storage.rs), so the suite isn't safe to
+      # run concurrently against one shared database.
+      - name: cargo test
+        run: cargo test --workspace -- --test-threads=1
+
+  helm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - run: helm lint deploy/helm/coderunner
+      - run: helm template deploy/helm/coderunner > /dev/null

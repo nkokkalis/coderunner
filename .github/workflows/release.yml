@@ -1,0 +1,135 @@
+name: Release
+
+# Builds and publishes the container image. Runs on every push to main
+# (so the CI/Security workflows' findings stay current against what's
+# actually shippable) and on version tags (what actually gets deployed).
+# PRs never publish -- they only need CI/Security, which run separately.
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  # Never cancel a tag push mid-publish -- only coalesce redundant
+  # in-flight builds on the same branch.
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # keyless cosign signing via GitHub OIDC, no stored key/secret
+      security-events: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # ghcr.io requires a lowercase path; github.repository preserves
+      # whatever case the org/repo actually has, so it can't be used
+      # directly (docker/metadata-action normalizes this for the tags it
+      # generates, but the SBOM/scan/sign steps below construct the
+      # reference by hand and need it pre-lowercased).
+      - name: Lowercase image name
+        id: image
+        run: echo "name=${IMAGE_NAME,,}" >> "$GITHUB_OUTPUT"
+        env:
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Derive image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=sha,format=long
+
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Generate SBOM (CycloneDX)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}@${{ steps.push.outputs.digest }}
+          format: cyclonedx
+          output: sbom.cdx.json
+
+      # Report step: CRITICAL+HIGH, always uploaded to the Security tab,
+      # never fails the build by itself.
+      - name: Scan built image (report)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}@${{ steps.push.outputs.digest }}
+          format: sarif
+          output: trivy-image.sarif
+          severity: CRITICAL,HIGH
+
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-image.sarif
+
+      # Gate step: a second, separate scan restricted to CRITICAL only,
+      # this one allowed to fail the job. Split from the report step
+      # above because trivy's own --exit-code applies to every severity
+      # named in --severity, with no way to report on HIGH without also
+      # gating on it -- base-image HIGHs land upstream on a schedule this
+      # repo doesn't control and shouldn't block every push to main, but
+      # an actual CRITICAL in the shipped image should.
+      - name: Scan built image (gate on CRITICAL)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}@${{ steps.push.outputs.digest }}
+          severity: CRITICAL
+          exit-code: "1"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom.cdx.json
+
+      - uses: sigstore/cosign-installer@v3
+
+      # Keyless signing: cosign requests a short-lived certificate from
+      # Fulcio using this job's GitHub OIDC token (id-token: write above)
+      # and records the signature in the public Rekor transparency log --
+      # no signing key to generate, store, or rotate. Signs the resolved
+      # digest, not a mutable tag, so the signature can't be silently
+      # retargeted at a different image later.
+      - name: Sign the image (keyless)
+        run: |
+          cosign sign --yes \
+            "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+        env:
+          REGISTRY: ${{ env.REGISTRY }}
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.push.outputs.digest }}

@@ -1,0 +1,28 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    # Grouped so a routine round of patch/minor bumps lands as one PR
+    # instead of a flood -- a security fix that needs its own review
+    # (like the async-nats bump that fixed the RUSTSEC-2026-004[89]/
+    # -0098/-0099/-0104 advisories) still opens separately since
+    # Dependabot only groups non-security updates this way.
+    groups:
+      cargo-dependencies:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

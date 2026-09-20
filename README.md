@@ -250,6 +250,55 @@ process, not one tenant's slice of it. That's intentional: this is
 operator-facing telemetry (capacity planning, alerting, debugging a
 stuck dispatcher), not tenant-facing usage data.
 
+## CI/CD and supply-chain security
+
+Three workflows under `.github/workflows/`, all validated locally before
+being committed (`actionlint` for syntax, plus actually running every
+tool they call against this repo — not just written and hoped-for):
+
+- **`ci.yml`** — `cargo fmt --check`, `cargo clippy -D warnings`,
+  `cargo build --workspace`, `cargo test --workspace` against real
+  Postgres + NATS JetStream (the NATS service is started as a plain
+  `docker run ... -js` step, not GitHub's `services:` block, since that
+  block can't override a container's command and JetStream needs `-js`
+  on NATS's own command line), and `helm lint`/`helm template` on the
+  chart. Runs on every push to `main` and every PR.
+- **`security.yml`** — `cargo-deny` (advisories/licenses/bans/sources,
+  config in `deny.toml`), `gitleaks` (secret scanning, full git
+  history), Trivy filesystem scan (dependency vulnerabilities, a second
+  independent check alongside cargo-deny), Trivy config scan (Dockerfile
+  + Kubernetes/Helm manifests against Trivy's misconfiguration rules),
+  and `kube-linter` (a distinct Kubernetes-specific rule set) against
+  both the rendered Helm output and the raw `deploy/k8s/` manifests.
+  Runs on every push/PR to `main` plus a weekly schedule, since a new
+  CVE can land against something already merged.
+- **`release.yml`** — builds and pushes the container image to GHCR on
+  every push to `main` and on version tags, generates a CycloneDX SBOM,
+  scans the built image with Trivy (reports CRITICAL+HIGH to the
+  Security tab; only an actual CRITICAL fails the job — a HIGH in a
+  base-OS package on a schedule this repo doesn't control shouldn't
+  block every push), and signs the resolved image digest with `cosign`
+  using keyless signing (a short-lived cert from Fulcio via this job's
+  own GitHub OIDC token, recorded in the public Rekor log) — no signing
+  key to generate, store, or rotate.
+
+**`deny.toml`**'s license allow-list and the one advisory ignore entry
+(`atomic-polyfill`, transitive via `postcard -> heapless`, whose own
+RUSTSEC advisory says "No safe upgrade is available") both come from
+actually running `cargo deny check` against this workspace's real
+dependency tree, not a template. Re-run it after bumping `postcard` to
+see if that particular ignore can be dropped.
+
+Setting this up found and fixed two real things, not hypothetical
+gaps: `async-nats` was pinned to a version whose own `rustls-webpki`
+requirement carried four live RUSTSEC advisories (see the commit that
+bumped it), and the container's base image change (`debian:
+bookworm-slim` → `gcr.io/distroless/cc-debian12`, see "Building the
+container image" above) came directly from what Trivy found scanning
+the image these workflows now scan on every build.
+
+See `SECURITY.md` for the vulnerability reporting process.
+
 ## Known limitations (not fixed, flagged deliberately rather than silently)
 
 - **`max_chain_depth` isn't enforced.** `emit()` can trigger another

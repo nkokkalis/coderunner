@@ -1,0 +1,99 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Advisory databases and base images move even when this repo's own
+    # code doesn't — catch a newly-published CVE against something
+    # already merged, not just at PR time.
+    - cron: "0 6 * * 1"
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Checks advisories (RUSTSEC), license compliance, banned/duplicate
+      # crates, and dependency sources against deny.toml at the repo root.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # gitleaks scans full history, not just the checked-out commit
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  trivy-repo:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      # Filesystem scan: vulnerable dependencies (belt-and-suspenders
+      # alongside cargo-deny above, which only sees the Rust graph) plus
+      # any secrets/misconfigurations Trivy's own rules catch across the
+      # whole repo, not just Cargo.lock.
+      - name: Trivy filesystem scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: sarif
+          output: trivy-fs.sarif
+          severity: CRITICAL,HIGH
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-fs.sarif
+
+  trivy-config:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      # Config scan: Dockerfile and Kubernetes/Helm manifests against
+      # Trivy's built-in misconfiguration rules (e.g. missing
+      # USER/resource limits) -- independent of kube-linter below, which
+      # checks a different, Kubernetes-specific rule set.
+      - name: Trivy config scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: .
+          format: sarif
+          output: trivy-config.sarif
+          severity: CRITICAL,HIGH
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-config.sarif
+
+  kube-linter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Render Helm chart
+        run: helm template deploy/helm/coderunner > /tmp/rendered.yaml
+      - name: kube-linter (Helm output)
+        uses: stackrox/kube-linter-action@v1
+        with:
+          directory: /tmp/rendered.yaml
+      - name: kube-linter (raw k8s manifests)
+        uses: stackrox/kube-linter-action@v1
+        with:
+          directory: deploy/k8s
