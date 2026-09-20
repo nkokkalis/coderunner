@@ -53,6 +53,8 @@ async fn main() -> anyhow::Result<()> {
                 anyhow::anyhow!("usage: coderunner-server bootstrap-tenant <name>")
             })?;
             bootstrap_tenant(&name).await
+        } else if cmd == "migrate" {
+            migrate().await
         } else {
             serve().await
         }
@@ -61,6 +63,23 @@ async fn main() -> anyhow::Result<()> {
     };
     tracing_guard.shutdown();
     result
+}
+
+/// Applies pending migrations and exits — `serve()` also runs them on
+/// every boot (so a single-binary deployment never needs this), but a
+/// standalone command is what lets CI (or a real rollout's migration
+/// job, run once before new pods start) get a schema in place without
+/// booting the full server and everything it tries to connect to
+/// (NATS, binding a port).
+async fn migrate() -> anyhow::Result<()> {
+    let database_url = env_var(
+        "DATABASE_URL",
+        "postgres://postgres:postgres@localhost:5432/coderunner",
+    );
+    let store = PgStore::connect(&database_url).await?;
+    sqlx::migrate!("../../migrations").run(store.pool()).await?;
+    println!("migrations applied");
+    Ok(())
 }
 
 /// One-shot CLI helper: create a tenant and print a fresh API key to
