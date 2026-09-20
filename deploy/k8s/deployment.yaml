@@ -93,6 +93,18 @@ spec:
             # way.
             # - name: OTEL_EXPORTER_OTLP_ENDPOINT
             #   value: "http://otel-collector.observability.svc.cluster.local:4317"
+            # Landlock needs a 5.13+ kernel; not guaranteed across every node
+            # pool -- and, confirmed by actually running this image under a
+            # rootless container runtime, a modern kernel isn't sufficient
+            # either: the outer container's own seccomp/capability
+            # restrictions can block the landlock_* syscalls even when the
+            # node kernel itself supports them, and coderunner-runner can't
+            # tell those two cases apart. Uncomment if you hit that.
+            # coderunner-server refuses to start without Landlock unless
+            # this is set. Prefer fixing the node kernel or the runtime's
+            # seccomp profile over reaching for this.
+            # - name: INSECURE_DEV
+            #   value: "1"
           # No emptyDir/writable paths mounted: workers write nothing to
           # disk (Landlock denies it anyway) and the server itself is
           # stateless besides its Postgres connection.
@@ -120,11 +132,3 @@ spec:
               # `exec: {command: ["sleep", "5"]}`.
               sleep:
                 seconds: 5
-      # Landlock needs a 5.13+ kernel; not guaranteed across every node
-      # pool. Uncomment if your nodes don't have it — coderunner-server
-      # refuses to start without Landlock unless this is set, per the
-      # architecture plan's deploy notes. Prefer fixing the node kernel
-      # over reaching for this.
-      # env:
-      #   - name: INSECURE_DEV
-      #     value: "1"
