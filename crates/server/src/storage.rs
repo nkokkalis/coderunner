@@ -828,7 +828,7 @@ pub fn base64_lite(bytes: &[u8]) -> String {
 /// to put straight in an `Authorization: Bearer` header, unambiguous to
 /// copy-paste (no base64 padding/URL-safety questions).
 fn generate_api_key() -> String {
-    use rand::RngCore;
+    use rand::Rng; // rand 0.10 renamed the old `RngCore` trait to `Rng`
     let mut buf = [0u8; 32];
     rand::rng().fill_bytes(&mut buf);
     hex::encode(buf)
