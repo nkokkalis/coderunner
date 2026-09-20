@@ -54,6 +54,7 @@ async fn blocks_cloud_metadata_endpoint() {
     let result = broker
         .handle(
             script_id,
+            0,
             fetch_req("http://169.254.169.254/latest/meta-data/"),
         )
         .await;
@@ -72,7 +73,7 @@ async fn blocks_loopback() {
     let (broker, store) = broker().await;
     let script_id = fresh_script(&store).await;
     let result = broker
-        .handle(script_id, fetch_req("http://127.0.0.1:9999/"))
+        .handle(script_id, 0, fetch_req("http://127.0.0.1:9999/"))
         .await;
     assert!(matches!(result, CapResult::Error { .. }));
 }
@@ -82,7 +83,7 @@ async fn blocks_localhost_hostname_too() {
     let (broker, store) = broker().await;
     let script_id = fresh_script(&store).await;
     let result = broker
-        .handle(script_id, fetch_req("http://localhost:9999/"))
+        .handle(script_id, 0, fetch_req("http://localhost:9999/"))
         .await;
     assert!(
         matches!(result, CapResult::Error { .. }),
@@ -95,7 +96,7 @@ async fn blocks_private_range() {
     let (broker, store) = broker().await;
     let script_id = fresh_script(&store).await;
     let result = broker
-        .handle(script_id, fetch_req("http://10.0.0.1/"))
+        .handle(script_id, 0, fetch_req("http://10.0.0.1/"))
         .await;
     assert!(matches!(result, CapResult::Error { .. }));
 }
@@ -105,7 +106,7 @@ async fn blocks_non_http_scheme() {
     let (broker, store) = broker().await;
     let script_id = fresh_script(&store).await;
     let result = broker
-        .handle(script_id, fetch_req("file:///etc/passwd"))
+        .handle(script_id, 0, fetch_req("file:///etc/passwd"))
         .await;
     assert!(matches!(result, CapResult::Error { .. }));
 }
@@ -122,7 +123,7 @@ async fn host_policy_denylist_blocks_even_public_hosts() {
     let broker = Broker::new(store.clone(), policy);
     let script_id = fresh_script(&store).await;
     let result = broker
-        .handle(script_id, fetch_req("https://example.com/"))
+        .handle(script_id, 0, fetch_req("https://example.com/"))
         .await;
     assert!(matches!(result, CapResult::Error { .. }));
 }
@@ -132,7 +133,7 @@ async fn fetches_a_real_public_endpoint() {
     let (broker, store) = broker().await;
     let script_id = fresh_script(&store).await;
     let result = broker
-        .handle(script_id, fetch_req("https://example.com/"))
+        .handle(script_id, 0, fetch_req("https://example.com/"))
         .await;
     match result {
         CapResult::HttpFetch { status, body, .. } => {
@@ -154,6 +155,7 @@ async fn kv_round_trips_through_broker() {
     let set = broker
         .handle(
             script_id,
+            0,
             CapReq::KvSet {
                 key: "greeting".to_string(),
                 value: serde_json::to_vec(&serde_json::json!("hi")).unwrap(),
@@ -166,6 +168,7 @@ async fn kv_round_trips_through_broker() {
     let get = broker
         .handle(
             script_id,
+            0,
             CapReq::KvGet {
                 key: "greeting".to_string(),
             },
@@ -182,6 +185,7 @@ async fn kv_round_trips_through_broker() {
     let list = broker
         .handle(
             script_id,
+            0,
             CapReq::KvList {
                 prefix: "".to_string(),
             },
@@ -192,6 +196,7 @@ async fn kv_round_trips_through_broker() {
     let delete = broker
         .handle(
             script_id,
+            0,
             CapReq::KvDelete {
                 key: "greeting".to_string(),
             },
@@ -202,6 +207,7 @@ async fn kv_round_trips_through_broker() {
     let get_after_delete = broker
         .handle(
             script_id,
+            0,
             CapReq::KvGet {
                 key: "greeting".to_string(),
             },
@@ -217,6 +223,7 @@ async fn emit_is_explicitly_denied_without_an_event_bus_configured() {
     let result = broker
         .handle(
             script_id,
+            0,
             CapReq::Emit {
                 topic: "test".to_string(),
                 payload: serde_json::to_vec(&serde_json::json!(1)).unwrap(),
@@ -256,6 +263,7 @@ async fn emit_publishes_to_the_tenant_scoped_subject_on_a_real_nats_server() {
     let result = broker
         .handle(
             script_id,
+            2,
             CapReq::Emit {
                 topic: "orders.created".to_string(),
                 payload: serde_json::to_vec(&serde_json::json!({"id": 7})).unwrap(),
@@ -272,6 +280,14 @@ async fn emit_publishes_to_the_tenant_scoped_subject_on_a_real_nats_server() {
         .unwrap()
         .expect("no message received");
     assert_eq!(received.subject.as_str(), expected_subject);
+    assert_eq!(
+        received
+            .headers
+            .as_ref()
+            .and_then(|headers| headers.get("X-Coderunner-Chain-Depth"))
+            .map(|v| v.as_str()),
+        Some("3")
+    );
     let payload: serde_json::Value = serde_json::from_slice(&received.payload).unwrap();
     assert_eq!(payload, serde_json::json!({"id": 7}));
 }
@@ -284,6 +300,7 @@ async fn http_fetch_cannot_override_the_host_header() {
     let result = broker
         .handle(
             script_id,
+            0,
             CapReq::HttpFetch {
                 method: "GET".to_string(),
                 url: "https://httpbin.org/headers".to_string(),

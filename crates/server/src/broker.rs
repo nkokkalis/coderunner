@@ -23,6 +23,7 @@ use crate::storage::PgStore;
 const MAX_REDIRECTS: u32 = 3;
 const MAX_RESPONSE_BYTES: usize = 5 << 20; // 5 MiB
 const MAX_HEADER_BYTES: usize = 64 << 10;
+const CHAIN_DEPTH_HEADER: &str = "X-Coderunner-Chain-Depth";
 
 #[derive(Clone)]
 pub struct Broker {
@@ -55,10 +56,10 @@ impl Broker {
         }
     }
 
-    #[tracing::instrument(skip_all, fields(script_id = %script_id, kind = cap_req_kind(&req)))]
-    pub async fn handle(&self, script_id: ScriptId, req: CapReq) -> CapResult {
+    #[tracing::instrument(skip_all, fields(script_id = %script_id, chain_depth, kind = cap_req_kind(&req)))]
+    pub async fn handle(&self, script_id: ScriptId, chain_depth: u32, req: CapReq) -> CapResult {
         let kind = cap_req_kind(&req);
-        let result = self.dispatch(script_id, req).await;
+        let result = self.dispatch(script_id, chain_depth, req).await;
         let outcome = if matches!(result, CapResult::Error { .. }) {
             "error"
         } else {
@@ -68,7 +69,7 @@ impl Broker {
         result
     }
 
-    async fn dispatch(&self, script_id: ScriptId, req: CapReq) -> CapResult {
+    async fn dispatch(&self, script_id: ScriptId, chain_depth: u32, req: CapReq) -> CapResult {
         match req {
             CapReq::HttpFetch {
                 method,
@@ -116,7 +117,9 @@ impl Broker {
                     message: e.to_string(),
                 },
             },
-            CapReq::Emit { topic, payload } => self.emit(script_id, &topic, payload).await,
+            CapReq::Emit { topic, payload } => {
+                self.emit(script_id, chain_depth, &topic, payload).await
+            }
         }
     }
 
@@ -124,18 +127,13 @@ impl Broker {
     /// per tenant so one tenant's scripts can never accidentally (or
     /// deliberately) trigger another's event triggers, since
     /// `list_event_triggers_by_source` matches on the full subject.
-    ///
-    /// Known limitation: this enforces `RunLimits::emit_budget` (a cap on
-    /// emits *within* a single run, already applied in the worker before
-    /// this is ever called) but nothing yet tracks `max_chain_depth`
-    /// *across* runs — the plan's design for capping a self-triggering
-    /// cascade (script A emits something that triggers script B which
-    /// emits back to something that triggers script A). A pathological
-    /// trigger cycle could still loop indefinitely across many runs even
-    /// though each individual run's own emit count is bounded. Needs a
-    /// `chain_depth` column threaded through `insert_pending_run` and
-    /// into here before that's closed — noted, not yet done.
-    async fn emit(&self, script_id: ScriptId, topic: &str, payload: Vec<u8>) -> CapResult {
+    async fn emit(
+        &self,
+        script_id: ScriptId,
+        chain_depth: u32,
+        topic: &str,
+        payload: Vec<u8>,
+    ) -> CapResult {
         let Some(events) = &self.events else {
             return CapResult::Error {
                 message: "emit: no event bus configured for this deployment (NATS_URL not set)"
@@ -151,7 +149,15 @@ impl Broker {
             }
         };
         let subject = format!("coderunner.events.{tenant_id}.{topic}");
-        match events.publish(subject, payload.into()).await {
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert(
+            CHAIN_DEPTH_HEADER,
+            (chain_depth.saturating_add(1)).to_string(),
+        );
+        match events
+            .publish_with_headers(subject, headers, payload.into())
+            .await
+        {
             Ok(ack) => match ack.await {
                 Ok(_) => CapResult::Emit,
                 Err(e) => CapResult::Error {

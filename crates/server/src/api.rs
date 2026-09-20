@@ -191,7 +191,7 @@ async fn manual_run(
 
     let run_id = state
         .store
-        .insert_pending_run(tenant_id, id, version_id, None, None, req.payload, &key)
+        .insert_pending_run(tenant_id, id, version_id, None, None, 0, req.payload, &key)
         .await?
         .ok_or_else(|| {
             ApiError(
@@ -470,6 +470,7 @@ async fn webhook_ingress(
             version_id,
             None,
             None,
+            0,
             payload,
             &idem,
         )

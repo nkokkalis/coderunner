@@ -112,6 +112,7 @@ async fn nats_message_creates_a_pending_run_for_matching_trigger() {
     let run = found.expect("expected a run to be created from the NATS message within 5s");
     assert_eq!(run.payload, serde_json::json!({"order_id": 42}));
     assert!(run.idempotency_key.starts_with(&format!("nats:{subject}:")));
+    assert_eq!(run.chain_depth, 0);
 }
 
 #[tokio::test]
@@ -144,4 +145,67 @@ async fn message_on_unsubscribed_subject_creates_no_run() {
     let _ = tokio::time::timeout(Duration::from_secs(5), loop_handle).await;
 
     assert_eq!(store.list_runs(script_id, 10).await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn chain_depth_header_is_carried_into_created_runs() {
+    let store = store().await;
+    let script_id = fresh_script(&store).await;
+    let subject = format!("coderunner.events.test.{}", Uuid::new_v4());
+
+    store
+        .create_trigger(
+            script_id,
+            TriggerKind::Event,
+            None,
+            None,
+            None,
+            Some(&subject),
+            MisfirePolicy::Skip,
+            OverlapPolicy::Allow,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let cfg = EventSourceConfig {
+        nats_url: nats_url(),
+        stream_name: format!("test-stream-{}", Uuid::new_v4()),
+        subject_filter: subject.clone(),
+        consumer_name: format!("test-consumer-{}", Uuid::new_v4()),
+    };
+
+    let shutdown = CancellationToken::new();
+    let loop_handle = tokio::spawn(run_event_loop(store.clone(), cfg.clone(), shutdown.clone()));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let client = async_nats::connect(&cfg.nats_url).await.unwrap();
+    let js = async_nats::jetstream::new(client);
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert("X-Coderunner-Chain-Depth", "3");
+    js.publish_with_headers(
+        subject.clone(),
+        headers,
+        serde_json::json!({"order_id": 42}).to_string().into(),
+    )
+    .await
+    .unwrap()
+    .await
+    .unwrap();
+
+    let mut found = None;
+    for _ in 0..50 {
+        let runs = store.list_runs(script_id, 10).await.unwrap();
+        if let Some(r) = runs.into_iter().next() {
+            found = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), loop_handle).await;
+
+    let run = found.expect("expected a run to be created from the NATS message within 5s");
+    assert_eq!(run.chain_depth, 3);
 }

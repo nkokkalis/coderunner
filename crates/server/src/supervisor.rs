@@ -173,12 +173,12 @@ impl Supervisor {
         handle_cap: F,
     ) -> Result<(RunOutcome, RunStats), RunError>
     where
-        F: Fn(ScriptId, coderunner_proto::CapReq) -> Fut,
+        F: Fn(coderunner_proto::CapReq) -> Fut,
         Fut: std::future::Future<Output = CapResult>,
     {
         let RunRequest {
             run_id,
-            script_id,
+            script_id: _,
             bytecode,
             payload,
             limits,
@@ -208,7 +208,7 @@ impl Supervisor {
         let deadline = Duration::from_millis(limits.timeout_ms) + self.config.watchdog_grace;
         let result = tokio::time::timeout(
             deadline,
-            drive(&mut worker.stream, script_id, &mut observer, handle_cap),
+            drive(&mut worker.stream, &mut observer, handle_cap),
         )
         .await;
 
@@ -245,19 +245,18 @@ impl Supervisor {
 
 async fn drive<F, Fut>(
     stream: &mut tokio::net::UnixStream,
-    script_id: ScriptId,
     observer: &mut impl RunObserver,
     handle_cap: F,
 ) -> Result<(RunOutcome, RunStats), worker_ipc::IpcError>
 where
-    F: Fn(ScriptId, coderunner_proto::CapReq) -> Fut,
+    F: Fn(coderunner_proto::CapReq) -> Fut,
     Fut: std::future::Future<Output = CapResult>,
 {
     loop {
         match worker_ipc::recv(stream).await? {
             WorkerMsg::Log { level, message, .. } => observer.on_log(level, &message),
             WorkerMsg::CapReq { id, req, .. } => {
-                let result = handle_cap(script_id, req).await;
+                let result = handle_cap(req).await;
                 worker_ipc::send(stream, &HostMsg::CapResp { id, result }).await?;
             }
             WorkerMsg::Finished { outcome, stats, .. } => return Ok((outcome, stats)),
