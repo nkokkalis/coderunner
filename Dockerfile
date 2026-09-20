@@ -1,7 +1,7 @@
 # Both binaries land in the same directory in the final image so
 # coderunner-server's default_runner_bin() sibling-path lookup (see
 # main.rs) finds coderunner-runner with zero configuration.
-FROM rust:1.90-bookworm AS builder
+FROM rust:1.97-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends cmake \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
