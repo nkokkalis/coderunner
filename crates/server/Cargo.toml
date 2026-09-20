@@ -30,7 +30,7 @@ bytes.workspace = true
 
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "json", "migrate"] }
 axum = "0.8"
-tower-http = { version = "0.6", features = ["trace"] }
+tower-http = { version = "0.7", features = ["trace"] }
 postcard.workspace = true
 nix = { version = "0.29", features = ["process", "resource", "signal", "socket", "net"] }
 libc = "0.2"
