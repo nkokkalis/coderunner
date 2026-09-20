@@ -26,16 +26,25 @@ jobs:
 
   secrets:
     runs-on: ubuntu-latest
-    # Dependabot-triggered runs get a read-only GITHUB_TOKEN that GitHub
-    # doesn't let the `permissions:` key widen (a deliberate platform
-    # restriction against a compromised dependency's PR escalating its
-    # own CI token) -- confirmed by this exact job failing 403
-    # "Resource not accessible by integration" on every Dependabot PR
-    # when it tried to list the PR's commits. Dependabot's diffs are
-    # auto-generated version bumps, not attacker-controlled free text,
-    # so skipping this one check for that one actor is a reasonable
-    # trade rather than a workaround for a problem worth chasing further.
-    if: github.actor != 'dependabot[bot]'
+    # A PR that Dependabot *opened* gets a read-only GITHUB_TOKEN that
+    # GitHub doesn't let the `permissions:` key widen (a deliberate
+    # platform restriction against a compromised dependency's PR
+    # escalating its own CI token) -- confirmed by this exact job
+    # failing 403 "Resource not accessible by integration" trying to
+    # list the PR's commits. The restriction travels with the PR, not
+    # the pusher of any one commit: gating on `github.actor` (who
+    # triggered *this* run) instead of the PR's actual author is wrong
+    # and was caught for real -- pushing a manual fix commit to a
+    # Dependabot-opened PR as a human user still failed with the same
+    # 403, because `github.actor` was then the human, not
+    # `dependabot[bot]`, so the old condition let the doomed job run
+    # anyway. `github.event.pull_request.user.login` is the PR's
+    # original opener and doesn't change no matter who pushes later
+    # commits to the same branch. Dependabot's diffs are auto-generated
+    # version bumps, not attacker-controlled free text, so skipping this
+    # one check for PRs it opened is a reasonable trade rather than a
+    # workaround for a problem worth chasing further.
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login != 'dependabot[bot]'
     steps:
       - uses: actions/checkout@v4
         with:
