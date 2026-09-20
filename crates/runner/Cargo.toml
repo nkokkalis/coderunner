@@ -19,7 +19,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-mlua = { version = "0.11", features = ["luau", "vendored", "serialize"] }
+mlua = { version = "0.12", features = ["luau", "vendored", "serialize"] }
 nix = { version = "0.31", features = ["process", "resource", "signal", "socket", "net"] }
 extrasafe = { version = "0.5", features = ["landlock"] }
 libc = "0.2"
