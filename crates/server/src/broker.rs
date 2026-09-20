@@ -15,7 +15,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use coderunner_core::ssrf::{self, HostPolicy, SsrfError};
-use coderunner_core::ScriptId;
+use coderunner_core::{ScriptId, CHAIN_DEPTH_HEADER};
 use coderunner_proto::{CapReq, CapResult};
 
 use crate::storage::PgStore;
@@ -23,8 +23,6 @@ use crate::storage::PgStore;
 const MAX_REDIRECTS: u32 = 3;
 const MAX_RESPONSE_BYTES: usize = 5 << 20; // 5 MiB
 const MAX_HEADER_BYTES: usize = 64 << 10;
-const CHAIN_DEPTH_HEADER: &str = "X-Coderunner-Chain-Depth";
-
 #[derive(Clone)]
 pub struct Broker {
     store: PgStore,

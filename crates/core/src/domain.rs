@@ -164,6 +164,7 @@ pub struct RunLimits {
 /// get no error until it actually ran and hit the real, silently lower
 /// ceiling.
 pub const MAX_MEMORY_BYTES: usize = 512 << 20; // 512 MiB
+pub const CHAIN_DEPTH_HEADER: &str = "X-Coderunner-Chain-Depth";
 
 impl Default for RunLimits {
     fn default() -> Self {

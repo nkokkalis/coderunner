@@ -15,11 +15,10 @@
 
 use async_nats::jetstream::consumer::pull;
 use async_nats::jetstream::{self, stream};
+use coderunner_core::CHAIN_DEPTH_HEADER;
 use futures::StreamExt;
 
 use crate::storage::PgStore;
-
-const CHAIN_DEPTH_HEADER: &str = "X-Coderunner-Chain-Depth";
 
 #[derive(Clone)]
 pub struct EventSourceConfig {
