@@ -147,7 +147,16 @@ docker build -t coderunner:latest .
 Multi-stage; both binaries land in the same directory in the final image
 so `coderunner-server`'s runner-binary lookup (next to itself) needs no
 configuration. `rust:1.90-bookworm` builder stage needs `cmake` for the
-vendored Luau build (already in the Dockerfile).
+vendored Luau build (already in the Dockerfile). Final stage is
+`gcr.io/distroless/cc-debian12` — verified via `ldd` against the actual
+built binaries that libc/libgcc_s/libm/libstdc++ is genuinely everything
+either binary links against, nothing more. This isn't just a style
+choice: scanning the previous `debian:bookworm-slim`-based image with
+Trivy found a CRITICAL in `zlib1g` (Debian `will_not_fix`) plus several
+CRITICAL/HIGH CVEs in `perl-base`/`util-linux` — base-OS packages never
+invoked by anything coderunner actually does. distroless ships no
+shell, package manager, perl, or util-linux, so that surface isn't
+suppressed after the fact, it's just not present in the image.
 
 ## Deploying
 

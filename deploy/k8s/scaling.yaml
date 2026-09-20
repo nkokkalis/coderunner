@@ -29,3 +29,8 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: coderunner
+  # Without this (k8s 1.26+), a pod already unhealthy for other reasons
+  # can block a voluntary eviction (node drain, cluster upgrade) even
+  # though evicting it costs nothing -- it's not serving traffic anyway.
+  # AlwaysAllow means the PDB only ever protects *healthy* replicas.
+  unhealthyPodEvictionPolicy: AlwaysAllow

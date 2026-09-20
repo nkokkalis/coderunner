@@ -34,6 +34,19 @@ spec:
       automountServiceAccountToken: false
       serviceAccountName: coderunner
       terminationGracePeriodSeconds: 40 # > TERMINATION_GRACE_SECONDS (30) below
+      # Soft, not required: losing this preference shouldn't block
+      # scheduling on a small/single-node cluster, but on anything larger
+      # it's what keeps a single node failure from taking out more than
+      # one replica at a time -- the entire point of running N of them.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: coderunner
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -43,7 +56,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: coderunner
-          image: coderunner:latest # replace with your built/pushed image
+          image: coderunner:0.1.0 # replace with your actual built/pushed image and tag -- never `latest` (untraceable, unpinnable)
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

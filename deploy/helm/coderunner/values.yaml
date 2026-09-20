@@ -1,6 +1,10 @@
 image:
   repository: coderunner
-  tag: latest
+  # Defaults to the chart's own appVersion rather than "latest" --
+  # `latest` is untraceable (which build is actually running?) and
+  # unpinnable (a rollback can't ask for it by name). Override this to
+  # whatever tag your build/push pipeline actually produced.
+  tag: "0.1.0"
   pullPolicy: IfNotPresent
 
 replicaCount: 3

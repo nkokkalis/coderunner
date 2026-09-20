@@ -38,6 +38,19 @@ spec:
       automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
       serviceAccountName: {{ include "coderunner.serviceAccountName" . }}
       terminationGracePeriodSeconds: {{ add .Values.terminationGraceSeconds 10 }}
+      # Soft, not required: losing this preference shouldn't block
+      # scheduling on a small/single-node cluster, but on anything larger
+      # it's what keeps a single node failure from taking out more than
+      # one replica at a time -- the entire point of running N of them.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "coderunner.selectorLabels" . | nindent 20 }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
