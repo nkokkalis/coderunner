@@ -378,7 +378,7 @@ async fn process_leased_run(
         memory_bytes: script.memory_bytes as usize,
         ..Default::default()
     };
-    if run.chain_depth > limits.max_chain_depth {
+    if run.chain_depth >= limits.max_chain_depth {
         tracing::warn!(
             chain_depth = run.chain_depth,
             max_chain_depth = limits.max_chain_depth,

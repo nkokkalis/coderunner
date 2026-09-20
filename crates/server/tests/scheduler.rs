@@ -548,7 +548,7 @@ async fn reaper_tick_reclaims_expired_leases() {
 }
 
 #[tokio::test]
-async fn dispatcher_fails_a_run_whose_chain_depth_is_already_over_limit() {
+async fn dispatcher_fails_a_run_whose_chain_depth_is_at_or_over_limit() {
     let store = store().await;
     let tenant_id = store
         .create_tenant(&format!("sched-test-{}", Uuid::new_v4()))
@@ -579,7 +579,7 @@ async fn dispatcher_fails_a_run_whose_chain_depth_is_already_over_limit() {
             version_id,
             None,
             None,
-            coderunner_core::RunLimits::default().max_chain_depth + 1,
+            coderunner_core::RunLimits::default().max_chain_depth,
             serde_json::json!({}),
             &format!("deep-{}", Uuid::new_v4()),
         )
