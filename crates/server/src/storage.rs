@@ -420,6 +420,14 @@ impl PgStore {
         Ok(row.map(|r| r.get("id")))
     }
 
+    pub async fn has_run_with_idempotency_key(&self, idempotency_key: &str) -> Result<bool> {
+        let row = sqlx::query("select exists(select 1 from runs where idempotency_key = $1) as e")
+            .bind(idempotency_key)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.get("e"))
+    }
+
     pub async fn get_run(&self, id: RunId) -> Result<Run> {
         let row = sqlx::query(
             "select id, tenant_id, script_id, script_version_id, trigger_id, chain_depth, status::text,

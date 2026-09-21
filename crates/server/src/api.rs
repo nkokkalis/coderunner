@@ -443,12 +443,6 @@ async fn webhook_ingress(
         // Same status for unknown vs. disabled — don't help enumerate tokens.
         return Err(ApiError(StatusCode::NOT_FOUND, "not found".to_string()));
     };
-    if !state.webhook_rate_limiter.check(token.clone()) {
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "webhook rate limit exceeded for this token; try again later".to_string(),
-        ));
-    }
     let script = state.store.get_script(script_id).await?;
     let Some(version_id) = script.active_version_id else {
         return Err(ApiError(
@@ -471,6 +465,22 @@ async fn webhook_ingress(
             )
         });
 
+    let duplicate_delivery = || {
+        (
+            StatusCode::ACCEPTED,
+            Json(json!({"status": "duplicate delivery, already accepted"})),
+        )
+    };
+    if !state.webhook_rate_limiter.check(token.clone()) {
+        if state.store.has_run_with_idempotency_key(&idem).await? {
+            return Ok(duplicate_delivery());
+        }
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "webhook rate limit exceeded for this token; try again later".to_string(),
+        ));
+    }
+
     let run_id = state
         .store
         .insert_pending_run(
@@ -486,10 +496,7 @@ async fn webhook_ingress(
         .await?;
     match run_id {
         Some(id) => Ok((StatusCode::ACCEPTED, Json(json!({"run_id": id})))),
-        None => Ok((
-            StatusCode::ACCEPTED,
-            Json(json!({"status": "duplicate delivery, already accepted"})),
-        )),
+        None => Ok(duplicate_delivery()),
     }
 }
 

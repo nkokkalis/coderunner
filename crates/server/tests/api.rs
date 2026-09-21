@@ -603,6 +603,22 @@ async fn webhook_rate_limit_returns_429_and_refills() {
         .unwrap();
     assert_eq!(first.status(), StatusCode::ACCEPTED);
 
+    let duplicate = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/hooks/{token}"),
+            None,
+            Some(serde_json::json!({"hello": "world"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        body_json(duplicate).await["status"],
+        "duplicate delivery, already accepted"
+    );
+
     let limited = app
         .clone()
         .oneshot(req(
