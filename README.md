@@ -302,11 +302,6 @@ See `SECURITY.md` for the vulnerability reporting process.
 
 ## Known limitations (not fixed, flagged deliberately rather than silently)
 
-- **NATS has no reconnect/backoff loop.** If the connection drops, the
-  event-consumer task exits and event-based triggers stop firing until
-  the process restarts. Cron, interval, and webhook triggers are
-  unaffected. Fine for v1; worth fixing before depending on NATS
-  event triggers for anything latency-sensitive.
 - **`mem_peak_bytes` is sampled once at the end of a run**, not tracked
   at its true peak (which would need periodic sampling or an allocator
   hook). Still far more useful than the alternative of not reporting it

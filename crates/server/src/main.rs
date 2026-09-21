@@ -183,11 +183,7 @@ async fn serve() -> anyhow::Result<()> {
 
     // NATS is an optional event source (alongside webhooks, which need no
     // extra config) — only spawned if NATS_URL is actually set, so a
-    // deployment without a NATS cluster isn't forced to have one. No
-    // reconnect/backoff loop here yet: if the connection drops, this task
-    // exits and event-based triggers stop firing until the process
-    // restarts. Fine for v1, worth revisiting before depending on it for
-    // anything latency-sensitive.
+    // deployment without a NATS cluster isn't forced to have one.
     let events = env::var("NATS_URL").ok().map(|nats_url| {
         let cfg = EventSourceConfig {
             nats_url,

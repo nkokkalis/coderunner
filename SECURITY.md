@@ -48,5 +48,8 @@ a vulnerability.
 README.md's "Known limitations" section lists gaps that are already
 tracked and flagged rather than silently present — please check there
 first, since re-reporting one of those doesn't need a private report
-(a normal issue/PR is fine). As of this writing that list includes:
-no NATS reconnect/backoff.
+(a normal issue/PR is fine). As of this writing the security-relevant
+items from that list (NATS reconnect/backoff, rate limiting, and
+per-tenant `ssrf::HostPolicy` wiring) have all been resolved; see
+README.md directly for what's still open (lower-severity operational
+gaps like log retention and `overlap_policy` enforcement).
