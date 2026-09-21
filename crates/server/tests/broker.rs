@@ -20,7 +20,7 @@ async fn broker() -> (Broker, PgStore) {
     let store = PgStore::connect(&url)
         .await
         .expect("connect to test database");
-    (Broker::new(store.clone(), HostPolicy::default()), store)
+    (Broker::new(store.clone()), store)
 }
 
 async fn fresh_script(store: &PgStore) -> Uuid {
@@ -45,6 +45,24 @@ fn fetch_req(url: &str) -> CapReq {
         headers: vec![],
         body: None,
         timeout_ms: 5000,
+    }
+}
+
+fn error_message(result: CapResult) -> String {
+    match result {
+        CapResult::Error { message } => message,
+        other => panic!("expected error result, got {other:?}"),
+    }
+}
+
+fn assert_not_policy_rejected(result: CapResult) {
+    match result {
+        CapResult::HttpFetch { .. } => {}
+        CapResult::Error { message } => assert!(
+            !message.contains("denied by policy") && !message.contains("not on the allowlist"),
+            "expected request to get past host policy, got: {message}"
+        ),
+        other => panic!("unexpected result: {other:?}"),
     }
 }
 
@@ -113,20 +131,59 @@ async fn blocks_non_http_scheme() {
 }
 
 #[tokio::test]
-async fn host_policy_denylist_blocks_even_public_hosts() {
-    let url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://postgres:dev@localhost:15432/coderunner".to_string());
-    let store = PgStore::connect(&url).await.unwrap();
-    let policy = HostPolicy {
-        allow: None,
-        deny: vec!["example.com".to_string()],
-    };
-    let broker = Broker::new(store.clone(), policy);
+async fn tenant_host_policy_denylist_blocks_even_public_hosts() {
+    let (broker, store) = broker().await;
     let script_id = fresh_script(&store).await;
+    let tenant_id = store.get_script(script_id).await.unwrap().tenant_id;
+    store
+        .set_tenant_host_policy(
+            tenant_id,
+            &HostPolicy {
+                allow: None,
+                deny: vec!["denied.example.test".to_string()],
+            },
+        )
+        .await
+        .unwrap();
     let result = broker
-        .handle(script_id, 0, fetch_req("https://example.com/"))
+        .handle(script_id, 0, fetch_req("https://denied.example.test/"))
         .await;
-    assert!(matches!(result, CapResult::Error { .. }));
+    let message = error_message(result);
+    assert!(
+        message.contains("denied by policy"),
+        "expected deny-list rejection, got: {message}"
+    );
+}
+
+#[tokio::test]
+async fn tenant_host_policy_allowlist_can_reach_its_allowed_host() {
+    let (broker, store) = broker().await;
+    let script_id = fresh_script(&store).await;
+    let tenant_id = store.get_script(script_id).await.unwrap().tenant_id;
+    store
+        .set_tenant_host_policy(
+            tenant_id,
+            &HostPolicy {
+                allow: Some(vec!["allowed.example.test".to_string()]),
+                deny: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    let result = broker
+        .handle(script_id, 0, fetch_req("https://allowed.example.test/"))
+        .await;
+    assert_not_policy_rejected(result);
+
+    let blocked = broker
+        .handle(script_id, 0, fetch_req("https://blocked.example.test/"))
+        .await;
+    let blocked_message = error_message(blocked);
+    assert!(
+        blocked_message.contains("not on the allowlist"),
+        "allow-list policy should still default-deny other hosts, got: {blocked_message}"
+    );
 }
 
 #[tokio::test]
@@ -260,7 +317,7 @@ async fn emit_publishes_to_the_tenant_scoped_subject_on_a_real_nats_server() {
 
     let mut sub = client.subscribe(expected_subject.clone()).await.unwrap();
 
-    let broker = Broker::with_events(store, HostPolicy::default(), js);
+    let broker = Broker::with_events(store, js);
     let result = broker
         .handle(
             script_id,
@@ -330,7 +387,7 @@ async fn http_fetch_cannot_override_the_host_header() {
 #[tokio::test]
 async fn http_fetch_rate_limit_returns_an_error_and_refills() {
     let (_default_broker, store) = broker().await;
-    let broker = Broker::new(store.clone(), HostPolicy::default())
+    let broker = Broker::new(store.clone())
         .with_http_fetch_rate_limiter(RateLimiter::new(RateLimitConfig::new(20.0, 1)));
     let script_id = fresh_script(&store).await;
 
@@ -362,4 +419,45 @@ async fn http_fetch_rate_limit_returns_an_error_and_refills() {
         ),
         other => panic!("expected fetch to proceed and then fail SSRF, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn tenant_host_policies_do_not_leak_between_tenants() {
+    let (broker, store) = broker().await;
+    let blocked_script_id = fresh_script(&store).await;
+    let blocked_tenant_id = store.get_script(blocked_script_id).await.unwrap().tenant_id;
+    store
+        .set_tenant_host_policy(
+            blocked_tenant_id,
+            &HostPolicy {
+                allow: None,
+                deny: vec!["shared.example.test".to_string()],
+            },
+        )
+        .await
+        .unwrap();
+
+    let allowed_script_id = fresh_script(&store).await;
+
+    let blocked = broker
+        .handle(
+            blocked_script_id,
+            0,
+            fetch_req("https://shared.example.test/"),
+        )
+        .await;
+    let blocked_message = error_message(blocked);
+    assert!(
+        blocked_message.contains("denied by policy"),
+        "expected blocked tenant to hit its deny-list, got: {blocked_message}"
+    );
+
+    let allowed = broker
+        .handle(
+            allowed_script_id,
+            0,
+            fetch_req("https://shared.example.test/"),
+        )
+        .await;
+    assert_not_policy_rejected(allowed);
 }

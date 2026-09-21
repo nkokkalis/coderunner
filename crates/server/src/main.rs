@@ -136,20 +136,17 @@ async fn serve() -> anyhow::Result<()> {
     // both, and an extra idle NATS connection is cheap.
     let broker = match env::var("NATS_URL") {
         Ok(nats_url) => match async_nats::connect(&nats_url).await {
-            Ok(client) => Broker::with_events(
-                store.clone(),
-                coderunner_core::ssrf::HostPolicy::default(),
-                async_nats::jetstream::new(client),
-            )
-            .with_http_fetch_rate_limiter(http_fetch_rate_limiter.clone()),
+            Ok(client) => Broker::with_events(store.clone(), async_nats::jetstream::new(client))
+                .with_http_fetch_rate_limiter(http_fetch_rate_limiter.clone()),
             Err(e) => {
                 tracing::warn!(error = %e, "failed to connect to NATS for emit(); scripts calling emit() will see a clear error");
-                Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default())
+                Broker::new(store.clone())
                     .with_http_fetch_rate_limiter(http_fetch_rate_limiter.clone())
             }
         },
-        Err(_) => Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default())
-            .with_http_fetch_rate_limiter(http_fetch_rate_limiter.clone()),
+        Err(_) => {
+            Broker::new(store.clone()).with_http_fetch_rate_limiter(http_fetch_rate_limiter.clone())
+        }
     };
 
     let scheduler_config = SchedulerConfig {

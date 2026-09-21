@@ -65,7 +65,7 @@ async fn fresh_script(store: &PgStore) -> Uuid {
 async fn runs_a_trivial_script_end_to_end() {
     let store = store().await;
     let compiler = Compiler::new(runner_bin_path(), true);
-    let broker = Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default());
+    let broker = Broker::new(store.clone());
     let sup = supervisor(2);
     let script_id = fresh_script(&store).await;
 
@@ -106,7 +106,7 @@ async fn runs_a_trivial_script_end_to_end() {
 async fn worker_is_reused_from_the_idle_pool() {
     let store = store().await;
     let compiler = Compiler::new(runner_bin_path(), true);
-    let broker = Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default());
+    let broker = Broker::new(store.clone());
     let sup = supervisor(2);
     let script_id = fresh_script(&store).await;
     let bytecode = compiler.compile("return 1").await.unwrap();
@@ -140,7 +140,7 @@ async fn worker_is_reused_from_the_idle_pool() {
 async fn capability_calls_go_through_the_real_broker_ssrf_guard() {
     let store = store().await;
     let compiler = Compiler::new(runner_bin_path(), true);
-    let broker = Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default());
+    let broker = Broker::new(store.clone());
     let sup = supervisor(1);
     let script_id = fresh_script(&store).await;
 
@@ -195,7 +195,7 @@ impl RunObserver for CollectingObserver {
 async fn logs_are_delivered_to_the_observer() {
     let store = store().await;
     let compiler = Compiler::new(runner_bin_path(), true);
-    let broker = Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default());
+    let broker = Broker::new(store.clone());
     let sup = supervisor(1);
     let script_id = fresh_script(&store).await;
 
@@ -288,7 +288,7 @@ async fn watchdog_kills_a_worker_stuck_in_a_host_call() {
 
     // The pool must recover: a fresh worker takes over for the next run.
     let bytecode2 = compiler.compile("return 'still alive'").await.unwrap();
-    let broker = Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default());
+    let broker = Broker::new(store.clone());
     let (outcome2, _) = sup
         .run(
             RunRequest {
@@ -326,7 +326,7 @@ async fn pool_size_bounds_concurrent_worker_spawning() {
     // worker.
     let store = store().await;
     let compiler = Compiler::new(runner_bin_path(), true);
-    let broker = Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default());
+    let broker = Broker::new(store.clone());
     let sup = Supervisor::new(SupervisorConfig {
         runner_bin: runner_bin_path(),
         insecure_dev: true,

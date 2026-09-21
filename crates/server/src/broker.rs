@@ -14,8 +14,9 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use coderunner_core::ssrf::{self, HostPolicy, SsrfError};
-use coderunner_core::{ScriptId, TenantId, CHAIN_DEPTH_HEADER};
+use coderunner_core::ssrf::{self, SsrfError};
+use coderunner_core::TenantId;
+use coderunner_core::{ScriptId, CHAIN_DEPTH_HEADER};
 use coderunner_proto::{CapReq, CapResult};
 
 use crate::rate_limit::{RateLimiter, DEFAULT_HTTP_FETCH_RATE_LIMIT};
@@ -27,7 +28,6 @@ const MAX_HEADER_BYTES: usize = 64 << 10;
 #[derive(Clone)]
 pub struct Broker {
     store: PgStore,
-    host_policy: HostPolicy,
     /// `None` when the deployment has no `NATS_URL` configured — `emit`
     /// then fails with a clear error instead of silently pretending to
     /// have published anything.
@@ -36,23 +36,17 @@ pub struct Broker {
 }
 
 impl Broker {
-    pub fn new(store: PgStore, host_policy: HostPolicy) -> Self {
+    pub fn new(store: PgStore) -> Self {
         Broker {
             store,
-            host_policy,
             events: None,
             http_fetch_rate_limiter: RateLimiter::new(DEFAULT_HTTP_FETCH_RATE_LIMIT),
         }
     }
 
-    pub fn with_events(
-        store: PgStore,
-        host_policy: HostPolicy,
-        events: async_nats::jetstream::Context,
-    ) -> Self {
+    pub fn with_events(store: PgStore, events: async_nats::jetstream::Context) -> Self {
         Broker {
             store,
-            host_policy,
             events: Some(events),
             http_fetch_rate_limiter: RateLimiter::new(DEFAULT_HTTP_FETCH_RATE_LIMIT),
         }
@@ -84,22 +78,11 @@ impl Broker {
                 headers,
                 body,
                 timeout_ms,
-            } => match self.http_fetch_tenant(script_id).await {
-                Ok(tenant_id) => {
-                    if !self.http_fetch_rate_limiter.check(tenant_id) {
-                        return CapResult::Error {
-                            message:
-                                "http.fetch rate limit exceeded for this tenant; try again later"
-                                    .to_string(),
-                        };
-                    }
-                    match self.fetch(&method, &url, &headers, body, timeout_ms).await {
-                        Ok(result) => result,
-                        Err(e) => CapResult::Error {
-                            message: e.to_string(),
-                        },
-                    }
-                }
+            } => match self
+                .fetch(script_id, &method, &url, &headers, body, timeout_ms)
+                .await
+            {
+                Ok(result) => result,
                 Err(e) => CapResult::Error {
                     message: e.to_string(),
                 },
@@ -142,13 +125,6 @@ impl Broker {
                 self.emit(script_id, chain_depth, &topic, payload).await
             }
         }
-    }
-
-    async fn http_fetch_tenant(
-        &self,
-        script_id: ScriptId,
-    ) -> Result<TenantId, crate::storage::StoreError> {
-        Ok(self.store.get_script(script_id).await?.tenant_id)
     }
 
     /// Publishes to `coderunner.events.{tenant_id}.{topic}` — namespaced
@@ -200,12 +176,20 @@ impl Broker {
 
     async fn fetch(
         &self,
+        script_id: ScriptId,
         method: &str,
         url: &str,
         headers: &[(String, String)],
         body: Option<Vec<u8>>,
         timeout_ms: u64,
     ) -> Result<CapResult, FetchError> {
+        let (tenant_id, host_policy) = self
+            .store
+            .get_script_tenant_and_host_policy(script_id)
+            .await?;
+        if !self.http_fetch_rate_limiter.check(tenant_id) {
+            return Err(FetchError::RateLimited);
+        }
         let mut current_url = url.to_string();
         let mut redirects_left = MAX_REDIRECTS;
         let timeout = Duration::from_millis(timeout_ms.min(30_000));
@@ -214,9 +198,7 @@ impl Broker {
             let parsed = reqwest::Url::parse(&current_url).map_err(|_| FetchError::InvalidUrl)?;
             ssrf::validate_scheme(parsed.scheme()).map_err(FetchError::Ssrf)?;
             let host = parsed.host_str().ok_or(FetchError::InvalidUrl)?;
-            self.host_policy
-                .check_host(host)
-                .map_err(FetchError::Ssrf)?;
+            host_policy.check_host(host).map_err(FetchError::Ssrf)?;
             let port = parsed
                 .port_or_known_default()
                 .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
@@ -367,6 +349,8 @@ enum FetchError {
     InvalidMethod,
     #[error(transparent)]
     Ssrf(#[from] SsrfError),
+    #[error(transparent)]
+    Store(#[from] crate::storage::StoreError),
     #[error("DNS resolution failed: {0}")]
     Dns(String),
     #[error("failed to build HTTP client: {0}")]
@@ -381,4 +365,6 @@ enum FetchError {
     HeadersTooLarge,
     #[error("response exceeds {MAX_RESPONSE_BYTES} bytes")]
     ResponseTooLarge,
+    #[error("http.fetch rate limit exceeded for this tenant; try again later")]
+    RateLimited,
 }

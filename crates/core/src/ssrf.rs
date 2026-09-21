@@ -6,6 +6,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -29,7 +30,8 @@ pub fn validate_scheme(scheme: &str) -> Result<(), SsrfError> {
 
 /// Per-tenant host policy. `deny` always wins; if `allow` is `Some`, the
 /// host must additionally be on it (default-deny allowlisting).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HostPolicy {
     pub allow: Option<Vec<String>>,
     pub deny: Vec<String>,
