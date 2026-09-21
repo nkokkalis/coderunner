@@ -29,24 +29,24 @@ fn compose_file() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../compose.yaml")
 }
 
-fn control_nats(compose_args: &[&str], docker_args: &[&str]) {
+fn control_nats(args: &[&str]) {
     let compose_status = Command::new("docker")
         .args(["compose", "-f"])
         .arg(compose_file())
-        .args(compose_args)
+        .args(args)
         .status();
     if matches!(compose_status, Ok(status) if status.success()) {
         return;
     }
 
-    let docker_status = Command::new("docker").args(docker_args).status();
+    let docker_status = Command::new("docker").args(args).status();
     if matches!(docker_status, Ok(status) if status.success()) {
         return;
     }
 
     panic!(
         "failed to control local NATS with docker compose {:?} or docker {:?}",
-        compose_args, docker_args
+        args, args
     );
 }
 
@@ -309,9 +309,9 @@ async fn event_loop_reconnects_after_nats_restart() {
     .unwrap();
     wait_for_run_count(&store, script_id, 1).await;
 
-    control_nats(&["stop", "-t", "0", "nats"], &["stop", "-t", "0", "nats"]);
+    control_nats(&["stop", "-t", "0", "nats"]);
     tokio::time::sleep(Duration::from_secs(3)).await;
-    control_nats(&["start", "nats"], &["start", "nats"]);
+    control_nats(&["start", "nats"]);
     wait_for_nats(&cfg.nats_url).await;
 
     assert!(
