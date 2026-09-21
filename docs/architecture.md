@@ -236,7 +236,8 @@ return <value>  -- persisted as runs.result
   DNS rebinding can't slip through the gap between check and connect
 - max 3 redirects, each re-validated against the same rules
 - per-tenant host allow/deny list, response body cap (5 MB), request timeout (10s),
-  per-run request budget, per-tenant rate limit
+  per-run request budget, per-tenant rate limit (v1 is in-memory per node, so
+  fleet-wide throughput scales with node count)
 - strip hop-by-hop headers; no `Host` override; no arbitrary auth header injection
 
 **`emit`** publishes to `coderunner.events.{tenant}.{topic}` with an `x-depth` header
@@ -246,7 +247,8 @@ fails — that's the cutoff for runaway self-triggering loops, alongside the per
 ## Events
 
 - **Webhooks**: `POST /hooks/{token}` → constant-time token lookup → optional HMAC
-  verification → body cap → insert pending run → `202 {run_id}`. Rate limited per hook.
+  verification → body cap → insert pending run → `202 {run_id}`. Rate limited per hook
+  with the same current per-node scope as the HTTP API and `http.fetch`.
 - **NATS JetStream**: one durable pull consumer per subscription; each message inserts a
   run keyed on the message id and acks. Redelivery is idempotent by construction.
   Both go through the `runs` table rather than executing inline, so events inherit the

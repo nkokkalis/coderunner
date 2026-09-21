@@ -327,12 +327,6 @@ See `SECURITY.md` for the vulnerability reporting process.
 - **No per-tenant resource quotas** (concurrent runs across all of a
   tenant's scripts, runs/minute, CPU-seconds/day) — only the per-script
   `max_concurrency` above.
-- **No rate limiting** on the HTTP API, webhook ingress (`POST
-  /hooks/{token}`), or `http.fetch` egress per tenant. A malicious or
-  buggy client can call any endpoint (or a script can call
-  `http.fetch`) as fast as the process allows; only the per-run
-  `http_budget` count above bounds a single run, not sustained rate
-  across runs or across a tenant's scripts.
 - **Log retention has no partitioning/cleanup job.** `run_logs` grows
   unbounded; the architecture plan called for daily partitioning plus a
   retention job, neither of which exists yet.

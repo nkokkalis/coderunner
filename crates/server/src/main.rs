@@ -8,6 +8,9 @@ use coderunner_server::api::{router, AppState};
 use coderunner_server::broker::Broker;
 use coderunner_server::compiler::Compiler;
 use coderunner_server::events::{run_event_loop, EventSourceConfig};
+use coderunner_server::rate_limit::{
+    RateLimiter, DEFAULT_API_RATE_LIMIT, DEFAULT_HTTP_FETCH_RATE_LIMIT, DEFAULT_WEBHOOK_RATE_LIMIT,
+};
 use coderunner_server::scheduler::{
     run_dispatcher_loop, run_materializer_loop, run_reaper_loop, SchedulerConfig,
 };
@@ -111,6 +114,9 @@ async fn serve() -> anyhow::Result<()> {
     let insecure_dev = env::var("INSECURE_DEV").is_ok();
     let pool_size = env_parse("WORKER_POOL_SIZE", 4usize);
     let termination_grace = Duration::from_secs(env_parse("TERMINATION_GRACE_SECONDS", 30u64));
+    let api_rate_limiter = RateLimiter::new(DEFAULT_API_RATE_LIMIT);
+    let webhook_rate_limiter = RateLimiter::new(DEFAULT_WEBHOOK_RATE_LIMIT);
+    let http_fetch_rate_limiter = RateLimiter::new(DEFAULT_HTTP_FETCH_RATE_LIMIT);
 
     let store = PgStore::connect(&database_url).await?;
     tracing::info!("running migrations");
@@ -130,13 +136,17 @@ async fn serve() -> anyhow::Result<()> {
     // both, and an extra idle NATS connection is cheap.
     let broker = match env::var("NATS_URL") {
         Ok(nats_url) => match async_nats::connect(&nats_url).await {
-            Ok(client) => Broker::with_events(store.clone(), async_nats::jetstream::new(client)),
+            Ok(client) => Broker::with_events(store.clone(), async_nats::jetstream::new(client))
+                .with_http_fetch_rate_limiter(http_fetch_rate_limiter.clone()),
             Err(e) => {
                 tracing::warn!(error = %e, "failed to connect to NATS for emit(); scripts calling emit() will see a clear error");
                 Broker::new(store.clone())
+                    .with_http_fetch_rate_limiter(http_fetch_rate_limiter.clone())
             }
         },
-        Err(_) => Broker::new(store.clone()),
+        Err(_) => {
+            Broker::new(store.clone()).with_http_fetch_rate_limiter(http_fetch_rate_limiter.clone())
+        }
     };
 
     let scheduler_config = SchedulerConfig {
@@ -202,6 +212,8 @@ async fn serve() -> anyhow::Result<()> {
         store: store.clone(),
         compiler,
         metrics_handle,
+        api_rate_limiter,
+        webhook_rate_limiter,
     })
     .layer(tower_http::trace::TraceLayer::new_for_http());
     let app = with_draining_readyz(app, draining.clone());
