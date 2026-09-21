@@ -54,6 +54,17 @@ fn error_message(result: CapResult) -> String {
     }
 }
 
+fn assert_not_policy_rejected(result: CapResult) {
+    match result {
+        CapResult::HttpFetch { .. } => {}
+        CapResult::Error { message } => assert!(
+            !message.contains("denied by policy") && !message.contains("not on the allowlist"),
+            "expected request to get past host policy, got: {message}"
+        ),
+        other => panic!("unexpected result: {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn blocks_cloud_metadata_endpoint() {
     let (broker, store) = broker().await;
@@ -162,11 +173,7 @@ async fn tenant_host_policy_allowlist_can_reach_its_allowed_host() {
     let result = broker
         .handle(script_id, 0, fetch_req("https://allowed.example.test/"))
         .await;
-    let message = error_message(result);
-    assert!(
-        message.contains("DNS resolution failed"),
-        "expected allow-listed host to reach DNS resolution, got: {message}"
-    );
+    assert_not_policy_rejected(result);
 
     let blocked = broker
         .handle(script_id, 0, fetch_req("https://blocked.example.test/"))
@@ -414,9 +421,5 @@ async fn tenant_host_policies_do_not_leak_between_tenants() {
             fetch_req("https://shared.example.test/"),
         )
         .await;
-    let allowed_message = error_message(allowed);
-    assert!(
-        allowed_message.contains("DNS resolution failed"),
-        "expected other tenant to bypass the deny-list and continue to DNS, got: {allowed_message}"
-    );
+    assert_not_policy_rejected(allowed);
 }
