@@ -43,10 +43,14 @@ fn resolve_nats_container() -> String {
         .map(|(_, port)| port)
         .expect("NATS_URL should include an explicit port");
 
+    // `docker ps --filter publish=<port>` isn't portable: real Docker
+    // supports it, but Podman's `docker`-compatibility shim rejects it
+    // outright ("Error: publish is an invalid filter") -- confirmed by
+    // actually running it, not assumed. List names+ports and match the
+    // host port client-side instead, which both runtimes format
+    // identically (`0.0.0.0:<host>-><container>/tcp[, ...]`).
     let output = Command::new("docker")
-        .args(["ps", "--filter"])
-        .arg(format!("publish={port}"))
-        .args(["--format", "{{.Names}}"])
+        .args(["ps", "--format", "{{.Names}}\t{{.Ports}}"])
         .output()
         .expect("run docker ps to discover the NATS container");
     assert!(
@@ -55,9 +59,11 @@ fn resolve_nats_container() -> String {
     );
 
     let output = String::from_utf8(output.stdout).expect("docker ps output should be UTF-8");
+    let host_port_prefix = format!(":{port}->");
     let mut names = output
         .lines()
-        .filter(|line| !line.is_empty())
+        .filter(|line| line.contains(&host_port_prefix))
+        .filter_map(|line| line.split('\t').next())
         .map(str::to_owned);
     let name = names
         .next()
