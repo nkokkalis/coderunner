@@ -49,5 +49,5 @@ README.md's "Known limitations" section lists gaps that are already
 tracked and flagged rather than silently present — please check there
 first, since re-reporting one of those doesn't need a private report
 (a normal issue/PR is fine). As of this writing that list includes:
-no NATS reconnect/backoff, no rate limiting, and `ssrf::HostPolicy`
-not yet wired to per-tenant configuration.
+no NATS reconnect/backoff and `ssrf::HostPolicy` not yet wired to
+per-tenant configuration.

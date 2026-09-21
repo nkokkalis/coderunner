@@ -17,6 +17,7 @@ use coderunner_core::{MisfirePolicy, OverlapPolicy, RunLimits, ScriptId, Trigger
 
 use crate::auth::AuthedTenant;
 use crate::compiler::Compiler;
+use crate::rate_limit::RateLimiter;
 use crate::storage::{PgStore, StoreError};
 
 /// Deliberately just store + compiler: the API only ever creates rows
@@ -30,6 +31,8 @@ pub struct AppState {
     pub store: PgStore,
     pub compiler: Compiler,
     pub metrics_handle: metrics_exporter_prometheus::PrometheusHandle,
+    pub api_rate_limiter: RateLimiter<coderunner_core::TenantId>,
+    pub webhook_rate_limiter: RateLimiter<String>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -440,6 +443,12 @@ async fn webhook_ingress(
         // Same status for unknown vs. disabled — don't help enumerate tokens.
         return Err(ApiError(StatusCode::NOT_FOUND, "not found".to_string()));
     };
+    if !state.webhook_rate_limiter.check(token.clone()) {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "webhook rate limit exceeded for this token; try again later".to_string(),
+        ));
+    }
     let script = state.store.get_script(script_id).await?;
     let Some(version_id) = script.active_version_id else {
         return Err(ApiError(

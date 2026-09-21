@@ -9,6 +9,7 @@ use coderunner_core::ssrf::HostPolicy;
 use coderunner_core::{RunLimits, CHAIN_DEPTH_HEADER};
 use coderunner_proto::{CapReq, CapResult};
 use coderunner_server::broker::Broker;
+use coderunner_server::rate_limit::{RateLimitConfig, RateLimiter};
 use coderunner_server::storage::PgStore;
 use futures::StreamExt;
 use uuid::Uuid;
@@ -323,5 +324,42 @@ async fn http_fetch_cannot_override_the_host_header() {
         }
         CapResult::Error { message } => panic!("expected success, got: {message}"),
         other => panic!("unexpected result: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn http_fetch_rate_limit_returns_an_error_and_refills() {
+    let (_default_broker, store) = broker().await;
+    let broker = Broker::new(store.clone(), HostPolicy::default())
+        .with_http_fetch_rate_limiter(RateLimiter::new(RateLimitConfig::new(20.0, 1)));
+    let script_id = fresh_script(&store).await;
+
+    let first = broker
+        .handle(script_id, 0, fetch_req("http://127.0.0.1:9999/"))
+        .await;
+    assert!(matches!(first, CapResult::Error { .. }));
+
+    let limited = broker
+        .handle(script_id, 0, fetch_req("http://127.0.0.1:9999/"))
+        .await;
+    match limited {
+        CapResult::Error { message } => assert!(
+            message.contains("rate limit exceeded"),
+            "expected rate limit error, got: {message}"
+        ),
+        other => panic!("expected rate-limited error, got {other:?}"),
+    }
+
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    let refilled = broker
+        .handle(script_id, 0, fetch_req("http://127.0.0.1:9999/"))
+        .await;
+    match refilled {
+        CapResult::Error { message } => assert!(
+            !message.contains("rate limit exceeded"),
+            "expected the bucket to refill, got: {message}"
+        ),
+        other => panic!("expected fetch to proceed and then fail SSRF, got {other:?}"),
     }
 }

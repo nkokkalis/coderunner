@@ -3,6 +3,7 @@ pub mod auth;
 pub mod broker;
 pub mod compiler;
 pub mod events;
+pub mod rate_limit;
 pub mod scheduler;
 pub mod storage;
 pub mod supervisor;
