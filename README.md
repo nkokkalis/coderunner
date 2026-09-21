@@ -333,16 +333,6 @@ See `SECURITY.md` for the vulnerability reporting process.
   `http.fetch`) as fast as the process allows; only the per-run
   `http_budget` count above bounds a single run, not sustained rate
   across runs or across a tenant's scripts.
-- **`ssrf::HostPolicy` (per-tenant host allow/deny list) exists and is
-  tested but is never actually configured per tenant** — every call
-  site (`crates/server/src/main.rs`) constructs the broker with
-  `HostPolicy::default()`, a single process-wide policy applied
-  identically to every tenant. The private-IP/metadata-IP/loopback
-  blocking that policy also does is real and active; what's missing is
-  per-tenant customization (e.g. a tenant explicitly allow-listing a
-  specific internal host). Needs a `host_policy` column or table read
-  per-tenant before constructing (or parameterizing) the broker's SSRF
-  check.
 - **Log retention has no partitioning/cleanup job.** `run_logs` grows
   unbounded; the architecture plan called for daily partitioning plus a
   retention job, neither of which exists yet.

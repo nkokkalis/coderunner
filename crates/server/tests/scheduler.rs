@@ -296,7 +296,7 @@ async fn dispatcher_runs_a_leased_run_to_completion() {
         pool_size: 1,
         watchdog_grace: Duration::from_secs(2),
     });
-    let broker = Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default());
+    let broker = Broker::new(store.clone());
 
     let n = dispatcher_tick(&store, &sup, &broker, &cfg("node-a"))
         .await
@@ -326,7 +326,7 @@ async fn dispatcher_tick_actually_runs_a_batch_concurrently() {
         pool_size: 3,
         watchdog_grace: Duration::from_secs(2),
     });
-    let broker = Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default());
+    let broker = Broker::new(store.clone());
 
     let mut run_ids = Vec::new();
     for _ in 0..3 {
@@ -397,7 +397,7 @@ async fn dispatcher_records_a_script_failure_not_a_crash() {
         pool_size: 1,
         watchdog_grace: Duration::from_secs(2),
     });
-    let broker = Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default());
+    let broker = Broker::new(store.clone());
     dispatcher_tick(&store, &sup, &broker, &cfg("node-a"))
         .await
         .unwrap();
@@ -434,7 +434,7 @@ async fn logs_are_persisted_during_dispatch() {
         pool_size: 1,
         watchdog_grace: Duration::from_secs(2),
     });
-    let broker = Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default());
+    let broker = Broker::new(store.clone());
     dispatcher_tick(&store, &sup, &broker, &cfg("node-a"))
         .await
         .unwrap();
@@ -488,7 +488,7 @@ async fn log_lines_persist_in_the_order_they_were_logged() {
         pool_size: 1,
         watchdog_grace: Duration::from_secs(2),
     });
-    let broker = Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default());
+    let broker = Broker::new(store.clone());
     dispatcher_tick(&store, &sup, &broker, &cfg("node-a"))
         .await
         .unwrap();
@@ -593,7 +593,7 @@ async fn dispatcher_fails_a_run_whose_chain_depth_is_at_or_over_limit() {
         pool_size: 1,
         watchdog_grace: Duration::from_secs(2),
     });
-    let broker = Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default());
+    let broker = Broker::new(store.clone());
 
     dispatcher_tick(&store, &sup, &broker, &cfg("node-a"))
         .await
