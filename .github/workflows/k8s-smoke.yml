@@ -1,0 +1,263 @@
+name: Kubernetes smoke
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/k8s-smoke.yml
+      - Cargo.lock
+      - Cargo.toml
+      - Dockerfile
+      - crates/**/Cargo.toml
+      - deploy/**
+
+concurrency:
+  group: k8s-smoke-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  helm-kind-smoke:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v5
+      - uses: azure/setup-kubectl@v4
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: coderunner-smoke
+
+      - name: Build image
+        run: docker build -t coderunner:kind .
+
+      - name: Load image into kind
+        run: kind load docker-image coderunner:kind --name coderunner-smoke
+
+      - name: Start Postgres and NATS
+        run: |
+          set -euo pipefail
+          kubectl apply -f - <<'YAML'
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: postgres
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app: postgres
+            template:
+              metadata:
+                labels:
+                  app: postgres
+              spec:
+                containers:
+                  - name: postgres
+                    image: postgres:16-alpine
+                    env:
+                      - name: POSTGRES_PASSWORD
+                        value: dev
+                      - name: POSTGRES_DB
+                        value: coderunner
+                    ports:
+                      - containerPort: 5432
+                    readinessProbe:
+                      exec:
+                        command: ["sh", "-c", "pg_isready -U postgres -d coderunner"]
+                      periodSeconds: 2
+                      failureThreshold: 20
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: postgres
+          spec:
+            selector:
+              app: postgres
+            ports:
+              - port: 5432
+                targetPort: 5432
+          ---
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: nats
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app: nats
+            template:
+              metadata:
+                labels:
+                  app: nats
+              spec:
+                containers:
+                  - name: nats
+                    image: nats:2-alpine
+                    args: ["-js"]
+                    ports:
+                      - containerPort: 4222
+                    readinessProbe:
+                      tcpSocket:
+                        port: 4222
+                      periodSeconds: 2
+                      failureThreshold: 20
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: nats
+          spec:
+            selector:
+              app: nats
+            ports:
+              - port: 4222
+                targetPort: 4222
+          YAML
+          kubectl rollout status deployment/postgres --timeout=180s
+          kubectl rollout status deployment/nats --timeout=180s
+
+      - name: Install Helm chart
+        run: |
+          set -euo pipefail
+          helm_args=(
+            deploy/helm/coderunner
+            --set image.repository=coderunner
+            --set image.tag=kind
+            --set image.pullPolicy=IfNotPresent
+            --set replicaCount=1
+            --set workerPoolSize=1
+            --set autoscaling.enabled=false
+            --set podDisruptionBudget.enabled=false
+            --set database.url=******postgres:5432/coderunner
+            --set nats.url=nats://nats:4222
+            --set networkPolicy.postgresNamespace=default
+            --set networkPolicy.natsNamespace=default
+          )
+          if ! helm upgrade --install coderunner-smoke "${helm_args[@]}" --wait --timeout 180s; then
+            logs="$(kubectl logs deployment/coderunner --tail=200 2>&1 || kubectl logs deployment/coderunner --previous --tail=200 2>&1 || true)"
+            printf '%s\n' "$logs"
+            if grep -qi "Landlock is unavailable" <<<"$logs"; then
+              echo "kind reported no usable Landlock support; retrying with insecureDev=true"
+              helm upgrade --install coderunner-smoke "${helm_args[@]}" \
+                --set insecureDev=true \
+                --wait --timeout 180s
+            else
+              exit 1
+            fi
+          fi
+          kubectl rollout status deployment/coderunner --timeout=180s
+          kubectl wait --for=condition=Ready pod \
+            -l app.kubernetes.io/name=coderunner,app.kubernetes.io/instance=coderunner-smoke \
+            --timeout=180s
+
+      - name: Smoke test through the Service
+        run: |
+          set -euo pipefail
+          app_pod="$(kubectl get pod \
+            -l app.kubernetes.io/name=coderunner,app.kubernetes.io/instance=coderunner-smoke \
+            -o jsonpath='{.items[0].metadata.name}')"
+          tenant_output="$(kubectl exec "$app_pod" -- /usr/local/bin/coderunner-server bootstrap-tenant kind-smoke)"
+          printf '%s\n' "$tenant_output"
+          api_key="$(TENANT_OUTPUT="$tenant_output" python -c 'import os, re; match = re.search(r"^api_key:\\s+(\\S+)$", os.environ["TENANT_OUTPUT"], re.MULTILINE); print(match.group(1) if match else (_ for _ in ()).throw(SystemExit("failed to parse api_key from bootstrap-tenant output")))' )"
+          cat >/tmp/k8s-smoke.py <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          base = os.environ["API_BASE"].rstrip("/")
+          api_key = os.environ["API_KEY"]
+
+          def request(method, path, body=None, *, expected=(200,)):
+              headers = {"Authorization": f"******"}
+              data = None
+              if body is not None:
+                  headers["Content-Type"] = "application/json"
+                  data = json.dumps(body).encode()
+              req = urllib.request.Request(
+                  base + path,
+                  data=data,
+                  headers=headers,
+                  method=method,
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=10) as resp:
+                      status = resp.getcode()
+                      payload = resp.read()
+              except urllib.error.HTTPError as exc:
+                  raise SystemExit(
+                      f"{method} {path} failed with {exc.code}: {exc.read().decode()}"
+                  ) from exc
+              if status not in expected:
+                  raise SystemExit(
+                      f"{method} {path} returned {status}, expected one of {expected}"
+                  )
+              return None if not payload else json.loads(payload)
+
+          with urllib.request.urlopen(f"{base}/readyz", timeout=10) as resp:
+              if resp.getcode() != 200:
+                  raise SystemExit(f"/readyz returned {resp.getcode()}")
+
+          script_id = request(
+              "POST",
+              "/v1/scripts",
+              {"name": "kind-smoke"},
+              expected=(201,),
+          )["id"]
+          request(
+              "POST",
+              f"/v1/scripts/{script_id}/versions",
+              {
+                  "source": 'local p = ... return { greeting = "hi " .. (p.name or "world") }'
+              },
+              expected=(201,),
+          )
+          run_id = request(
+              "POST",
+              f"/v1/scripts/{script_id}/run",
+              {"payload": {"name": "kind"}},
+              expected=(202,),
+          )["run_id"]
+
+          deadline = time.time() + 120
+          while time.time() < deadline:
+              run = request("GET", f"/v1/runs/{run_id}")
+              status = run["status"]
+              if status == "succeeded":
+                  if run.get("result") != {"greeting": "hi kind"}:
+                      raise SystemExit(f"unexpected result: {run}")
+                  print("kind Helm smoke test succeeded")
+                  raise SystemExit(0)
+              if status in {"failed", "cancelled"}:
+                  raise SystemExit(f"run finished unsuccessfully: {run}")
+              time.sleep(2)
+
+          raise SystemExit("timed out waiting for run completion")
+          PY
+          kubectl run smoke-client \
+            --image=python:3.12-alpine \
+            --restart=Never \
+            --rm -i \
+            --env API_BASE=http://coderunner.default.svc.cluster.local \
+            --env API_KEY="$api_key" \
+            --command -- \
+            sh -ceu 'cat >/tmp/k8s-smoke.py && python /tmp/k8s-smoke.py' \
+            < /tmp/k8s-smoke.py
+
+      - name: Dump cluster state on failure
+        if: failure()
+        run: |
+          kubectl get all
+          kubectl describe deployment/coderunner || true
+          kubectl describe pod -l app.kubernetes.io/name=coderunner || true
+          kubectl logs deployment/coderunner --tail=200 || true
+
+      - name: Delete kind cluster
+        if: always()
+        run: kind delete cluster --name coderunner-smoke
