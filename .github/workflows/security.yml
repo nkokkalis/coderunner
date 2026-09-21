@@ -26,25 +26,28 @@ jobs:
 
   secrets:
     runs-on: ubuntu-latest
-    # A PR that Dependabot *opened* gets a read-only GITHUB_TOKEN that
-    # GitHub doesn't let the `permissions:` key widen (a deliberate
-    # platform restriction against a compromised dependency's PR
-    # escalating its own CI token) -- confirmed by this exact job
-    # failing 403 "Resource not accessible by integration" trying to
-    # list the PR's commits. The restriction travels with the PR, not
-    # the pusher of any one commit: gating on `github.actor` (who
-    # triggered *this* run) instead of the PR's actual author is wrong
-    # and was caught for real -- pushing a manual fix commit to a
-    # Dependabot-opened PR as a human user still failed with the same
-    # 403, because `github.actor` was then the human, not
-    # `dependabot[bot]`, so the old condition let the doomed job run
-    # anyway. `github.event.pull_request.user.login` is the PR's
-    # original opener and doesn't change no matter who pushes later
-    # commits to the same branch. Dependabot's diffs are auto-generated
-    # version bumps, not attacker-controlled free text, so skipping this
-    # one check for PRs it opened is a reasonable trade rather than a
-    # workaround for a problem worth chasing further.
-    if: github.event_name != 'pull_request' || github.event.pull_request.user.login != 'dependabot[bot]'
+    # A PR opened by a bot account (Dependabot, GitHub Copilot's coding
+    # agent, ...) gets a read-only GITHUB_TOKEN that GitHub doesn't let
+    # the `permissions:` key widen (a deliberate platform restriction
+    # against a compromised/automated PR escalating its own CI token) --
+    # confirmed by this exact job failing 403 "Resource not accessible by
+    # integration" trying to list the PR's commits, first from Dependabot
+    # PRs and then again from Copilot coding-agent PRs (#13, #14) once
+    # those started appearing -- same root cause, different bot. Checking
+    # `user.type == 'Bot'` (confirmed via `gh api .../pulls/N` for both
+    # `dependabot[bot]` and Copilot's `Copilot` login) rather than an
+    # allowlist of specific bot login names means the next automated PR
+    # author doesn't silently hit this same failure before it's noticed.
+    # The restriction travels with the PR, not the pusher of any one
+    # commit: gating on `github.actor` (who triggered *this* run) instead
+    # of the PR's actual author is wrong -- pushing a manual fix commit
+    # to a bot-opened PR as a human still fails the same way, since the
+    # token restriction is tied to the PR's origin, not the latest
+    # commit's author. A bot's diffs are automated, not attacker-
+    # controlled free text, so skipping this one check for PRs a bot
+    # opened is a reasonable trade rather than a workaround worth chasing
+    # further.
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.type != 'Bot'
     steps:
       - uses: actions/checkout@v4
         with:
