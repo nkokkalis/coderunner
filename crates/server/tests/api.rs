@@ -9,6 +9,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use coderunner_server::api::{router, AppState};
 use coderunner_server::compiler::Compiler;
+use coderunner_server::rate_limit::{RateLimitConfig, RateLimiter};
 use coderunner_server::storage::PgStore;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -26,6 +27,17 @@ fn runner_bin_path() -> PathBuf {
 }
 
 async fn test_app() -> (axum::Router, PgStore, String) {
+    test_app_with_limits(
+        RateLimiter::new(RateLimitConfig::new(20.0, 40)),
+        RateLimiter::new(RateLimitConfig::new(10.0, 20)),
+    )
+    .await
+}
+
+async fn test_app_with_limits(
+    api_rate_limiter: RateLimiter<coderunner_core::TenantId>,
+    webhook_rate_limiter: RateLimiter<String>,
+) -> (axum::Router, PgStore, String) {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:dev@localhost:15432/coderunner".to_string());
     let store = PgStore::connect(&url)
@@ -51,6 +63,8 @@ async fn test_app() -> (axum::Router, PgStore, String) {
         store: store.clone(),
         compiler,
         metrics_handle,
+        api_rate_limiter,
+        webhook_rate_limiter,
     });
     (app, store, raw_key)
 }
@@ -500,4 +514,121 @@ async fn memory_bytes_at_the_worker_ceiling_is_accepted() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn api_rate_limit_returns_429_and_refills() {
+    let (app, _store, key) = test_app_with_limits(
+        RateLimiter::new(RateLimitConfig::new(20.0, 1)),
+        RateLimiter::new(RateLimitConfig::new(20.0, 20)),
+    )
+    .await;
+
+    let first = app
+        .clone()
+        .oneshot(req("GET", "/v1/scripts", Some(&key), None))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let limited = app
+        .clone()
+        .oneshot(req("GET", "/v1/scripts", Some(&key), None))
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        body_json(limited).await["error"],
+        "API rate limit exceeded for this tenant; try again later"
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    let refilled = app
+        .oneshot(req("GET", "/v1/scripts", Some(&key), None))
+        .await
+        .unwrap();
+    assert_eq!(refilled.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn webhook_rate_limit_returns_429_and_refills() {
+    let (app, _store, key) = test_app_with_limits(
+        RateLimiter::new(RateLimitConfig::new(20.0, 20)),
+        RateLimiter::new(RateLimitConfig::new(20.0, 1)),
+    )
+    .await;
+    let create = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/scripts",
+            Some(&key),
+            Some(serde_json::json!({"name": "hook-rate-limit"})),
+        ))
+        .await
+        .unwrap();
+    let id = body_json(create).await["id"].as_str().unwrap().to_string();
+    app.clone()
+        .oneshot(req(
+            "POST",
+            &format!("/v1/scripts/{id}/versions"),
+            Some(&key),
+            Some(serde_json::json!({"source": "return 1"})),
+        ))
+        .await
+        .unwrap();
+    let hook = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/v1/scripts/{id}/webhooks"),
+            Some(&key),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(hook.status(), StatusCode::CREATED);
+    let token = body_json(hook).await["token"].as_str().unwrap().to_string();
+
+    let first = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/hooks/{token}"),
+            None,
+            Some(serde_json::json!({"hello": "world"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+
+    let limited = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/hooks/{token}"),
+            None,
+            Some(serde_json::json!({"hello": "again"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        body_json(limited).await["error"],
+        "webhook rate limit exceeded for this token; try again later"
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    let refilled = app
+        .oneshot(req(
+            "POST",
+            &format!("/hooks/{token}"),
+            None,
+            Some(serde_json::json!({"hello": "refilled"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(refilled.status(), StatusCode::ACCEPTED);
 }

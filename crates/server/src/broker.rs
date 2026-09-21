@@ -15,14 +15,16 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use coderunner_core::ssrf::{self, SsrfError};
-use coderunner_core::{ScriptId, CHAIN_DEPTH_HEADER};
+use coderunner_core::{ScriptId, TenantId, CHAIN_DEPTH_HEADER};
 use coderunner_proto::{CapReq, CapResult};
 
+use crate::rate_limit::{RateLimitConfig, RateLimiter};
 use crate::storage::PgStore;
 
 const MAX_REDIRECTS: u32 = 3;
 const MAX_RESPONSE_BYTES: usize = 5 << 20; // 5 MiB
 const MAX_HEADER_BYTES: usize = 64 << 10;
+const DEFAULT_HTTP_FETCH_RATE_LIMIT: RateLimitConfig = RateLimitConfig::new(10.0, 20);
 #[derive(Clone)]
 pub struct Broker {
     store: PgStore,
@@ -30,6 +32,7 @@ pub struct Broker {
     /// then fails with a clear error instead of silently pretending to
     /// have published anything.
     events: Option<async_nats::jetstream::Context>,
+    http_fetch_rate_limiter: RateLimiter<TenantId>,
 }
 
 impl Broker {
@@ -37,6 +40,7 @@ impl Broker {
         Broker {
             store,
             events: None,
+            http_fetch_rate_limiter: RateLimiter::new(DEFAULT_HTTP_FETCH_RATE_LIMIT),
         }
     }
 
@@ -44,7 +48,13 @@ impl Broker {
         Broker {
             store,
             events: Some(events),
+            http_fetch_rate_limiter: RateLimiter::new(DEFAULT_HTTP_FETCH_RATE_LIMIT),
         }
+    }
+
+    pub fn with_http_fetch_rate_limiter(mut self, limiter: RateLimiter<TenantId>) -> Self {
+        self.http_fetch_rate_limiter = limiter;
+        self
     }
 
     #[tracing::instrument(skip_all, fields(script_id = %script_id, chain_depth, kind = cap_req_kind(&req)))]
@@ -68,11 +78,25 @@ impl Broker {
                 headers,
                 body,
                 timeout_ms,
-            } => match self
-                .fetch(script_id, &method, &url, &headers, body, timeout_ms)
-                .await
-            {
-                Ok(result) => result,
+            } => match self.http_fetch_tenant(script_id).await {
+                Ok(tenant_id) => {
+                    if !self.http_fetch_rate_limiter.check(tenant_id) {
+                        return CapResult::Error {
+                            message:
+                                "http.fetch rate limit exceeded for this tenant; try again later"
+                                    .to_string(),
+                        };
+                    }
+                    match self
+                        .fetch(script_id, &method, &url, &headers, body, timeout_ms)
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(e) => CapResult::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 Err(e) => CapResult::Error {
                     message: e.to_string(),
                 },
@@ -115,6 +139,13 @@ impl Broker {
                 self.emit(script_id, chain_depth, &topic, payload).await
             }
         }
+    }
+
+    async fn http_fetch_tenant(
+        &self,
+        script_id: ScriptId,
+    ) -> Result<TenantId, crate::storage::StoreError> {
+        Ok(self.store.get_script(script_id).await?.tenant_id)
     }
 
     /// Publishes to `coderunner.events.{tenant_id}.{topic}` — namespaced
