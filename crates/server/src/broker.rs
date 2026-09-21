@@ -18,13 +18,12 @@ use coderunner_core::ssrf::{self, HostPolicy, SsrfError};
 use coderunner_core::{ScriptId, TenantId, CHAIN_DEPTH_HEADER};
 use coderunner_proto::{CapReq, CapResult};
 
-use crate::rate_limit::{RateLimitConfig, RateLimiter};
+use crate::rate_limit::{RateLimiter, DEFAULT_HTTP_FETCH_RATE_LIMIT};
 use crate::storage::PgStore;
 
 const MAX_REDIRECTS: u32 = 3;
 const MAX_RESPONSE_BYTES: usize = 5 << 20; // 5 MiB
 const MAX_HEADER_BYTES: usize = 64 << 10;
-const DEFAULT_HTTP_FETCH_RATE_LIMIT: RateLimitConfig = RateLimitConfig::new(10.0, 20);
 #[derive(Clone)]
 pub struct Broker {
     store: PgStore,

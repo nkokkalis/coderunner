@@ -1,4 +1,4 @@
-//! `Authorization: ****** -> tenant, via
+//! The Authorization header carries the tenant API key, resolved via
 //! `storage::authenticate_api_key`. An axum extractor so every handler
 //! that needs a tenant just takes `AuthedTenant` as a parameter and gets
 //! a 401 for free otherwise.
@@ -34,7 +34,7 @@ impl FromRequestParts<AppState> for AuthedTenant {
         let key = header.strip_prefix("Bearer ").ok_or_else(|| {
             auth_error(
                 StatusCode::UNAUTHORIZED,
-                "Authorization header must use a ******",
+                "Authorization header must include the API key scheme prefix",
             )
         })?;
 

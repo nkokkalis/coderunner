@@ -23,6 +23,10 @@ impl RateLimitConfig {
     }
 }
 
+pub const DEFAULT_API_RATE_LIMIT: RateLimitConfig = RateLimitConfig::new(20.0, 40);
+pub const DEFAULT_WEBHOOK_RATE_LIMIT: RateLimitConfig = RateLimitConfig::new(10.0, 20);
+pub const DEFAULT_HTTP_FETCH_RATE_LIMIT: RateLimitConfig = RateLimitConfig::new(10.0, 20);
+
 #[derive(Clone)]
 pub struct RateLimiter<K> {
     inner: Arc<Inner<K>>,

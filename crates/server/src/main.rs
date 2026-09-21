@@ -8,7 +8,9 @@ use coderunner_server::api::{router, AppState};
 use coderunner_server::broker::Broker;
 use coderunner_server::compiler::Compiler;
 use coderunner_server::events::{run_event_loop, EventSourceConfig};
-use coderunner_server::rate_limit::{RateLimitConfig, RateLimiter};
+use coderunner_server::rate_limit::{
+    RateLimiter, DEFAULT_API_RATE_LIMIT, DEFAULT_HTTP_FETCH_RATE_LIMIT, DEFAULT_WEBHOOK_RATE_LIMIT,
+};
 use coderunner_server::scheduler::{
     run_dispatcher_loop, run_materializer_loop, run_reaper_loop, SchedulerConfig,
 };
@@ -24,10 +26,6 @@ fn env_parse<T: std::str::FromStr>(name: &str, default: T) -> T {
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
 }
-
-const DEFAULT_API_RATE_LIMIT: RateLimitConfig = RateLimitConfig::new(20.0, 40);
-const DEFAULT_WEBHOOK_RATE_LIMIT: RateLimitConfig = RateLimitConfig::new(10.0, 20);
-const DEFAULT_HTTP_FETCH_RATE_LIMIT: RateLimitConfig = RateLimitConfig::new(10.0, 20);
 
 /// The runner binary ships in the same container image as this one (see
 /// `deploy/k8s/`), conventionally right next to it. `RUNNER_BIN`
