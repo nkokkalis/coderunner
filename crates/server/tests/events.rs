@@ -10,8 +10,11 @@ use std::time::Duration;
 use coderunner_core::{MisfirePolicy, OverlapPolicy, RunLimits, TriggerKind, CHAIN_DEPTH_HEADER};
 use coderunner_server::events::{run_event_loop, EventSourceConfig};
 use coderunner_server::storage::PgStore;
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+static NATS_SERVER_LOCK: RwLock<()> = RwLock::const_new(());
 
 async fn store() -> PgStore {
     let url = std::env::var("DATABASE_URL")
@@ -29,24 +32,74 @@ fn compose_file() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../compose.yaml")
 }
 
-fn control_nats(args: &[&str]) {
+fn resolve_nats_container() -> String {
+    if let Ok(name) = std::env::var("CODERUNNER_TEST_NATS_CONTAINER") {
+        return name;
+    }
+
+    let nats_url = nats_url();
+    let port = nats_url
+        .rsplit_once(':')
+        .map(|(_, port)| port)
+        .expect("NATS_URL should include an explicit port");
+
+    let output = Command::new("docker")
+        .args(["ps", "--filter"])
+        .arg(format!("publish={port}"))
+        .args(["--format", "{{.Names}}"])
+        .output()
+        .expect("run docker ps to discover the NATS container");
+    assert!(
+        output.status.success(),
+        "docker ps failed while discovering the NATS container"
+    );
+
+    let output = String::from_utf8(output.stdout).expect("docker ps output should be UTF-8");
+    let mut names = output
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned);
+    let name = names
+        .next()
+        .unwrap_or_else(|| panic!("no running Docker container publishes NATS_URL port {port}"));
+    assert!(
+        names.next().is_none(),
+        "multiple Docker containers publish NATS_URL port {port}; set CODERUNNER_TEST_NATS_CONTAINER to disambiguate"
+    );
+    name
+}
+
+fn control_nats(action: &str, container_name: &str) {
+    let compose_args: &[&str] = match action {
+        "stop" => &["stop", "-t", "0", "nats"],
+        "start" => &["start", "nats"],
+        other => panic!("unsupported NATS control action: {other}"),
+    };
     let compose_status = Command::new("docker")
         .args(["compose", "-f"])
         .arg(compose_file())
-        .args(args)
+        .args(compose_args)
         .status();
     if matches!(compose_status, Ok(status) if status.success()) {
         return;
     }
 
-    let docker_status = Command::new("docker").args(args).status();
+    let docker_status = match action {
+        "stop" => Command::new("docker")
+            .args(["stop", "-t", "0", container_name])
+            .status(),
+        "start" => Command::new("docker")
+            .args(["start", container_name])
+            .status(),
+        _ => unreachable!(),
+    };
     if matches!(docker_status, Ok(status) if status.success()) {
         return;
     }
 
     panic!(
-        "failed to control local NATS with docker compose {:?} or docker {:?}",
-        args, args
+        "failed to {action} local NATS with docker compose {:?} or docker container {:?}",
+        compose_args, container_name
     );
 }
 
@@ -98,6 +151,7 @@ async fn fresh_script(store: &PgStore) -> Uuid {
 
 #[tokio::test]
 async fn nats_message_creates_a_pending_run_for_matching_trigger() {
+    let _nats_guard = NATS_SERVER_LOCK.read().await;
     let store = store().await;
     let script_id = fresh_script(&store).await;
     let subject = format!("coderunner.events.test.{}", Uuid::new_v4());
@@ -164,6 +218,7 @@ async fn nats_message_creates_a_pending_run_for_matching_trigger() {
 
 #[tokio::test]
 async fn message_on_unsubscribed_subject_creates_no_run() {
+    let _nats_guard = NATS_SERVER_LOCK.read().await;
     let store = store().await;
     let script_id = fresh_script(&store).await;
     let subject = format!("coderunner.events.test.{}", Uuid::new_v4());
@@ -196,6 +251,7 @@ async fn message_on_unsubscribed_subject_creates_no_run() {
 
 #[tokio::test]
 async fn chain_depth_header_is_carried_into_created_runs() {
+    let _nats_guard = NATS_SERVER_LOCK.read().await;
     let store = store().await;
     let script_id = fresh_script(&store).await;
     let subject = format!("coderunner.events.test.{}", Uuid::new_v4());
@@ -259,9 +315,11 @@ async fn chain_depth_header_is_carried_into_created_runs() {
 
 #[tokio::test]
 async fn event_loop_reconnects_after_nats_restart() {
+    let _nats_guard = NATS_SERVER_LOCK.write().await;
     let store = store().await;
     let script_id = fresh_script(&store).await;
     let subject = format!("coderunner.events.test.{}", Uuid::new_v4());
+    let nats_container = resolve_nats_container();
 
     assert!(
         matches!(
@@ -309,9 +367,9 @@ async fn event_loop_reconnects_after_nats_restart() {
     .unwrap();
     wait_for_run_count(&store, script_id, 1).await;
 
-    control_nats(&["stop", "-t", "0", "nats"]);
+    control_nats("stop", &nats_container);
     tokio::time::sleep(Duration::from_secs(3)).await;
-    control_nats(&["start", "nats"]);
+    control_nats("start", &nats_container);
     wait_for_nats(&cfg.nats_url).await;
 
     assert!(
