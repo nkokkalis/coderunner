@@ -130,17 +130,13 @@ async fn serve() -> anyhow::Result<()> {
     // both, and an extra idle NATS connection is cheap.
     let broker = match env::var("NATS_URL") {
         Ok(nats_url) => match async_nats::connect(&nats_url).await {
-            Ok(client) => Broker::with_events(
-                store.clone(),
-                coderunner_core::ssrf::HostPolicy::default(),
-                async_nats::jetstream::new(client),
-            ),
+            Ok(client) => Broker::with_events(store.clone(), async_nats::jetstream::new(client)),
             Err(e) => {
                 tracing::warn!(error = %e, "failed to connect to NATS for emit(); scripts calling emit() will see a clear error");
-                Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default())
+                Broker::new(store.clone())
             }
         },
-        Err(_) => Broker::new(store.clone(), coderunner_core::ssrf::HostPolicy::default()),
+        Err(_) => Broker::new(store.clone()),
     };
 
     let scheduler_config = SchedulerConfig {

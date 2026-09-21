@@ -15,11 +15,13 @@
 //! into `coderunner-core` just for this boundary.
 
 use chrono::{DateTime, Utc};
+use coderunner_core::ssrf::HostPolicy;
 use coderunner_core::{
     MisfirePolicy, OverlapPolicy, Run, RunId, RunLimits, RunStatus, Script, ScriptId,
     ScriptVersion, ScriptVersionId, TenantId, Trigger, TriggerId, TriggerKind,
 };
 use sqlx::postgres::PgPoolOptions;
+use sqlx::types::Json;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -59,6 +61,36 @@ impl PgStore {
             .fetch_one(&self.pool)
             .await?;
         Ok(row.get("id"))
+    }
+
+    pub async fn set_tenant_host_policy(
+        &self,
+        tenant_id: TenantId,
+        host_policy: &HostPolicy,
+    ) -> Result<()> {
+        let result = sqlx::query("update tenants set host_policy = $2 where id = $1")
+            .bind(tenant_id)
+            .bind(Json(host_policy))
+            .execute(&self.pool)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    pub async fn get_script_host_policy(&self, script_id: ScriptId) -> Result<HostPolicy> {
+        let row = sqlx::query(
+            "select t.host_policy
+             from tenants t
+             join scripts s on s.tenant_id = t.id
+             where s.id = $1",
+        )
+        .bind(script_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        Ok(row.get::<Json<HostPolicy>, _>("host_policy").0)
     }
 
     // ---- api keys ----
