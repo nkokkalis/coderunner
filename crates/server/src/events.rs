@@ -17,8 +17,12 @@ use async_nats::jetstream::consumer::pull;
 use async_nats::jetstream::{self, stream};
 use coderunner_core::CHAIN_DEPTH_HEADER;
 use futures::StreamExt;
+use std::time::Duration;
 
 use crate::storage::PgStore;
+
+const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct EventSourceConfig {
@@ -60,6 +64,52 @@ pub async fn run_event_loop(
     cfg: EventSourceConfig,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), EventSourceError> {
+    let mut reconnect_attempt = 0u64;
+    let mut reconnect_backoff = INITIAL_RECONNECT_BACKOFF;
+
+    while !shutdown.is_cancelled() {
+        match connect_message_stream(&cfg).await {
+            Ok(mut messages) => {
+                reconnect_attempt = 0;
+                reconnect_backoff = INITIAL_RECONNECT_BACKOFF;
+
+                let disconnected_reason =
+                    process_message_stream(&store, &mut messages, &shutdown).await;
+                let Some(reason) = disconnected_reason else {
+                    break;
+                };
+                reconnect_attempt += 1;
+                tracing::warn!(
+                    attempt = reconnect_attempt,
+                    backoff_ms = reconnect_backoff.as_millis() as u64,
+                    reason,
+                    "NATS event consumer disconnected; retrying"
+                );
+            }
+            Err(error) => {
+                reconnect_attempt += 1;
+                tracing::warn!(
+                    attempt = reconnect_attempt,
+                    backoff_ms = reconnect_backoff.as_millis() as u64,
+                    error = %error,
+                    "failed to connect NATS event consumer; retrying"
+                );
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(reconnect_backoff) => {}
+            _ = shutdown.cancelled() => break,
+        }
+        reconnect_backoff = reconnect_backoff
+            .saturating_mul(2)
+            .min(MAX_RECONNECT_BACKOFF);
+    }
+
+    Ok(())
+}
+
+async fn connect_message_stream(cfg: &EventSourceConfig) -> Result<pull::Stream, EventSourceError> {
     let client = async_nats::connect(&cfg.nats_url).await?;
     let js = jetstream::new(client);
     let stream = js
@@ -78,26 +128,31 @@ pub async fn run_event_loop(
             },
         )
         .await?;
-    let mut messages = consumer.messages().await?;
+    Ok(consumer.messages().await?)
+}
 
+async fn process_message_stream(
+    store: &PgStore,
+    messages: &mut pull::Stream,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Option<String> {
     loop {
         tokio::select! {
-            _ = shutdown.cancelled() => break,
+            _ = shutdown.cancelled() => return None,
             next = messages.next() => {
                 match next {
                     Some(Ok(message)) => {
-                        handle_message(&store, &message).await;
+                        handle_message(store, &message).await;
                         if let Err(e) = message.ack().await {
                             tracing::warn!(error = %e, "failed to ack NATS message (will be redelivered; idempotent by design)");
                         }
                     }
-                    Some(Err(e)) => tracing::error!(error = %e, "NATS message stream error"),
-                    None => break, // consumer stream ended (e.g. connection closed)
+                    Some(Err(e)) => return Some(e.to_string()),
+                    None => return Some("consumer stream ended".to_string()),
                 }
             }
         }
     }
-    Ok(())
 }
 
 async fn handle_message(store: &PgStore, message: &async_nats::jetstream::Message) {
