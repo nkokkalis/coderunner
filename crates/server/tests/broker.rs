@@ -6,7 +6,7 @@
 //! `DATABASE_URL` convention this reuses.
 
 use coderunner_core::ssrf::HostPolicy;
-use coderunner_core::RunLimits;
+use coderunner_core::{RunLimits, CHAIN_DEPTH_HEADER};
 use coderunner_proto::{CapReq, CapResult};
 use coderunner_server::broker::Broker;
 use coderunner_server::storage::PgStore;
@@ -284,7 +284,7 @@ async fn emit_publishes_to_the_tenant_scoped_subject_on_a_real_nats_server() {
         received
             .headers
             .as_ref()
-            .and_then(|headers| headers.get("X-Coderunner-Chain-Depth"))
+            .and_then(|headers| headers.get(CHAIN_DEPTH_HEADER))
             .map(|v| v.as_str()),
         Some("3")
     );

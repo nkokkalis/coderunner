@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use coderunner_core::{MisfirePolicy, OverlapPolicy, RunLimits, TriggerKind};
+use coderunner_core::{MisfirePolicy, OverlapPolicy, RunLimits, TriggerKind, CHAIN_DEPTH_HEADER};
 use coderunner_server::events::{run_event_loop, EventSourceConfig};
 use coderunner_server::storage::PgStore;
 use tokio_util::sync::CancellationToken;
@@ -182,7 +182,7 @@ async fn chain_depth_header_is_carried_into_created_runs() {
     let client = async_nats::connect(&cfg.nats_url).await.unwrap();
     let js = async_nats::jetstream::new(client);
     let mut headers = async_nats::HeaderMap::new();
-    headers.insert("X-Coderunner-Chain-Depth", "3");
+    headers.insert(CHAIN_DEPTH_HEADER, "3");
     js.publish_with_headers(
         subject.clone(),
         headers,
