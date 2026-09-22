@@ -124,6 +124,13 @@ jobs:
       - name: Install Helm chart
         run: |
           set -euo pipefail
+          # kind's node image runs in Docker-in-Docker on the GitHub-hosted
+          # runner's kernel, which commonly lacks Landlock (needs 5.13+/
+          # 6.2+). The coderunner server pod itself boots fine either way —
+          # only the runner subprocess it spawns per script checks Landlock,
+          # so a boot-log grep here can't detect the gap before it bites.
+          # This is a CI-only ephemeral cluster, so always run insecure-dev
+          # rather than trying to detect Landlock support reactively.
           helm_args=(
             deploy/helm/coderunner
             --set image.repository=coderunner
@@ -137,19 +144,9 @@ jobs:
             --set nats.url=nats://nats:4222
             --set networkPolicy.postgresNamespace=default
             --set networkPolicy.natsNamespace=default
+            --set insecureDev=true
           )
-          if ! helm upgrade --install coderunner-smoke "${helm_args[@]}" --wait --timeout 180s; then
-            logs="$(kubectl logs deployment/coderunner --tail=200 2>&1 || kubectl logs deployment/coderunner --previous --tail=200 2>&1 || true)"
-            printf '%s\n' "$logs"
-            if grep -qi "Landlock is unavailable" <<<"$logs"; then
-              echo "kind reported no usable Landlock support; retrying with insecureDev=true"
-              helm upgrade --install coderunner-smoke "${helm_args[@]}" \
-                --set insecureDev=true \
-                --wait --timeout 180s
-            else
-              exit 1
-            fi
-          fi
+          helm upgrade --install coderunner-smoke "${helm_args[@]}" --wait --timeout 180s
           kubectl rollout status deployment/coderunner --timeout=180s
           kubectl wait --for=condition=Ready pod \
             -l app.kubernetes.io/name=coderunner,app.kubernetes.io/instance=coderunner-smoke \
