@@ -163,7 +163,7 @@ jobs:
             -o jsonpath='{.items[0].metadata.name}')"
           tenant_output="$(kubectl exec "$app_pod" -- /usr/local/bin/coderunner-server bootstrap-tenant kind-smoke)"
           printf '%s\n' "$tenant_output"
-          api_key="$(TENANT_OUTPUT="$tenant_output" python -c 'import os, re; match = re.search(r"^api_key:\\s+(\\S+)$", os.environ["TENANT_OUTPUT"], re.MULTILINE); print(match.group(1) if match else (_ for _ in ()).throw(SystemExit("failed to parse api_key from bootstrap-tenant output")))' )"
+          api_key="$(TENANT_OUTPUT="$tenant_output" python -c 'import os, re; match = re.search(r"^api_key:\s+(\S+)$", os.environ["TENANT_OUTPUT"], re.MULTILINE); print(match.group(1) if match else (_ for _ in ()).throw(SystemExit("failed to parse api_key from bootstrap-tenant output")))' )"
           cat >/tmp/k8s-smoke.py <<'PY'
           import json
           import os
