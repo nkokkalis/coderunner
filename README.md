@@ -176,8 +176,11 @@ Two equivalent options, same manifests underneath:
   against it, including with `autoscaling.enabled=false`,
   `networkPolicy.enabled=false`, and `database.existingSecret` set, to
   confirm each toggle actually removes/rewires the resource it's meant
-  to — not yet installed against a live cluster (see the limitations
-  section below).
+  to. CI also installs the chart into a real `kind` cluster on every
+  push to `main` and on relevant PRs, boots in-cluster Postgres/NATS,
+  and exercises the documented bootstrap-tenant → create-script →
+  add-version → manual-run → check-result round trip through the
+  Service.
 
 No leader election either way: N replicas coordinate purely through
 Postgres `SKIP LOCKED` leasing, so it scales by changing `replicas`.
@@ -325,22 +328,12 @@ See `SECURITY.md` for the vulnerability reporting process.
 - **Log retention has no partitioning/cleanup job.** `run_logs` grows
   unbounded; the architecture plan called for daily partitioning plus a
   retention job, neither of which exists yet.
-- **`compose.yaml`/k8s manifests/Helm chart haven't been run against a
-  live Kubernetes cluster** (no cluster was available in the session
-  this was built in) — the raw manifests are hand-validated for syntax,
-  and the Helm chart was verified with `helm lint` and `helm template`
-  across several value combinations (default, `autoscaling.enabled=
-  false`, `networkPolicy.enabled=false`, `database.existingSecret` set)
-  to confirm the rendered YAML is well-formed and each toggle actually
-  changes what it's supposed to. The design choices are load-bearing
-  and explained in both, but treat them as reviewed-not-battle-tested
-  until they've actually rolled out somewhere.
-  The **container image itself was built and run for real**, though:
-  `docker build` succeeded, and inside the running container —
-  `--network host` against the same dev Postgres/NATS as everything
-  else — `coderunner-runner compile` produced real bytecode and a full
+- **Kubernetes coverage is smoke-level, not exhaustive.** CI now creates
+  a real `kind` cluster, boots real in-cluster Postgres/NATS, installs
+  the Helm chart, and exercises the documented bootstrap-tenant →
   create-script → add-version → manual-run → check-result round trip
-  through the HTTP API returned the correct computed result, with a
-  non-zero `mem_peak_bytes` confirming that fix too. That exercises the
-  same binaries the k8s manifests would run; it just doesn't exercise
-  the k8s scheduling/networking/RBAC layer around them.
+  through the Service. That's enough to keep the manifests/chart/live
+  control-plane integration continuously exercised, but it still doesn't
+  deeply test every k8s-specific behavior (for example, HPA reactions
+  under sustained load or NetworkPolicy enforcement under a policy-
+  capable CNI).
