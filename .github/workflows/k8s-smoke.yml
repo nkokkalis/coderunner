@@ -175,7 +175,7 @@ jobs:
           api_key = os.environ["API_KEY"]
 
           def request(method, path, body=None, *, expected=(200,)):
-              headers = {"Authorization": f"******"}
+              headers = {"Authorization": f"Bearer {api_key}"}
               data = None
               if body is not None:
                   headers["Content-Type"] = "application/json"
