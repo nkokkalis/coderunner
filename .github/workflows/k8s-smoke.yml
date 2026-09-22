@@ -133,7 +133,7 @@ jobs:
             --set workerPoolSize=1
             --set autoscaling.enabled=false
             --set podDisruptionBudget.enabled=false
-            --set database.url=******postgres:5432/coderunner
+            --set database.url=postgres://postgres:dev@postgres:5432/coderunner
             --set nats.url=nats://nats:4222
             --set networkPolicy.postgresNamespace=default
             --set networkPolicy.natsNamespace=default
