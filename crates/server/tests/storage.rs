@@ -6,7 +6,7 @@
 //! claim, idempotent inserts) is actually correct against a real engine,
 //! not just "compiles".
 //!
-//! Run: `DATABASE_URL=postgres://postgres:dev@localhost:15432/coderunner \
+//! Run: `DATABASE_URL=postgres://postgres:dev@localhost:5432/coderunner \
 //!   cargo test -p coderunner-server --test storage -- --test-threads=1`
 //!
 //! `--test-threads=1` is required, not optional: `lease_pending_runs` is
@@ -21,12 +21,15 @@
 use chrono::{DateTime, Utc};
 use coderunner_core::{MisfirePolicy, OverlapPolicy, RunLimits, RunStatus, TriggerKind};
 use coderunner_server::storage::PgStore;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Barrier;
 use uuid::Uuid;
 
 async fn store() -> PgStore {
     let url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://postgres:dev@localhost:15432/coderunner".to_string());
-    PgStore::connect(&url)
+        .unwrap_or_else(|_| "postgres://postgres:dev@localhost:5432/coderunner".to_string());
+    PgStore::connect_with_max_connections(&url, 4)
         .await
         .expect("connect to test database (see module doc for DATABASE_URL)")
 }
@@ -286,6 +289,116 @@ async fn lease_pending_runs_respects_max_concurrency() {
         after_finish.iter().any(|r| r.id == other_id),
         "the remaining run should lease now that concurrency freed up"
     );
+}
+
+#[tokio::test]
+async fn lease_pending_runs_never_exceeds_max_concurrency_across_concurrent_nodes() {
+    let store = store().await;
+    let tenant_id = fresh_tenant(&store).await;
+    let (script_id, version_id) = fresh_script(&store, tenant_id).await;
+    let run_a = store
+        .insert_pending_run(
+            tenant_id,
+            script_id,
+            version_id,
+            None,
+            None,
+            0,
+            serde_json::json!({}),
+            &format!("race-a-{}", Uuid::new_v4()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let run_b = store
+        .insert_pending_run(
+            tenant_id,
+            script_id,
+            version_id,
+            None,
+            None,
+            0,
+            serde_json::json!({}),
+            &format!("race-b-{}", Uuid::new_v4()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let function_name = format!("lease_pending_runs_sleep_{suffix}");
+    let trigger_name = format!("lease_pending_runs_sleep_{suffix}");
+    sqlx::query(&format!(
+        "create function {function_name}() returns trigger language plpgsql as $$
+         begin
+             if new.status = 'leased' and old.status = 'pending' and new.script_id = '{script_id}'::uuid then
+                 perform pg_sleep(0.2);
+             end if;
+             return new;
+         end;
+         $$"
+    ))
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "create trigger {trigger_name} \
+         before update of status on runs \
+         for each row execute function {function_name}()"
+    ))
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let store_a = store.clone();
+    let store_b = store.clone();
+    let barrier_a = barrier.clone();
+    let barrier_b = barrier.clone();
+    let lease_a = tokio::spawn(async move {
+        barrier_a.wait().await;
+        store_a
+            .lease_pending_runs("node-a", 30, 10_000)
+            .await
+            .unwrap()
+    });
+    let lease_b = tokio::spawn(async move {
+        barrier_b.wait().await;
+        store_b
+            .lease_pending_runs("node-b", 30, 10_000)
+            .await
+            .unwrap()
+    });
+    let (leased_a, leased_b) = tokio::join!(lease_a, lease_b);
+
+    sqlx::query(&format!("drop trigger if exists {trigger_name} on runs"))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query(&format!("drop function if exists {function_name}()"))
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let leased_a = leased_a.unwrap();
+    let leased_b = leased_b.unwrap();
+    let leased_for_script = leased_a
+        .iter()
+        .chain(leased_b.iter())
+        .filter(|run| run.id == run_a || run.id == run_b)
+        .count();
+    assert_eq!(
+        leased_for_script, 1,
+        "concurrent nodes must not lease more runs than max_concurrency allows"
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let runs = store.list_runs(script_id, 10).await.unwrap();
+    let in_flight = runs
+        .iter()
+        .filter(|run| matches!(run.status, RunStatus::Leased | RunStatus::Running))
+        .count();
+    assert_eq!(in_flight, 1);
 }
 
 #[tokio::test]
