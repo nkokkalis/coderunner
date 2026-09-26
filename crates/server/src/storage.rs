@@ -31,9 +31,30 @@ pub enum StoreError {
     Db(#[from] sqlx::Error),
     #[error("not found")]
     NotFound,
+    #[error(transparent)]
+    QuotaExceeded(#[from] QuotaExceeded),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// Per-tenant quota overrides. `None` means "unlimited" so tenants are
+/// unrestricted by default until an operator explicitly sets a cap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TenantResourceQuotas {
+    pub max_concurrent_runs: Option<i32>,
+    pub max_runs_per_minute: Option<i32>,
+    pub max_cpu_seconds_per_day: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum QuotaExceeded {
+    #[error("tenant concurrent run quota exceeded (limit {limit})")]
+    ConcurrentRuns { limit: i32 },
+    #[error("tenant runs/minute quota exceeded (limit {limit})")]
+    RunsPerMinute { limit: i32 },
+    #[error("tenant CPU-seconds/day quota exceeded (limit {limit})")]
+    CpuSecondsPerDay { limit: i64 },
+}
 
 #[derive(Clone)]
 pub struct PgStore {
@@ -80,6 +101,30 @@ impl PgStore {
             .bind(Json(host_policy))
             .execute(&self.pool)
             .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    pub async fn set_tenant_resource_quotas(
+        &self,
+        tenant_id: TenantId,
+        quotas: TenantResourceQuotas,
+    ) -> Result<()> {
+        let result = sqlx::query(
+            "update tenants
+             set max_concurrent_runs = $2,
+                 max_runs_per_minute = $3,
+                 max_cpu_seconds_per_day = $4
+             where id = $1",
+        )
+        .bind(tenant_id)
+        .bind(quotas.max_concurrent_runs)
+        .bind(quotas.max_runs_per_minute)
+        .bind(quotas.max_cpu_seconds_per_day)
+        .execute(&self.pool)
+        .await?;
         if result.rows_affected() == 0 {
             return Err(StoreError::NotFound);
         }
@@ -397,6 +442,39 @@ impl PgStore {
         payload: serde_json::Value,
         idempotency_key: &str,
     ) -> Result<Option<RunId>> {
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query("select 1 from runs where idempotency_key = $1")
+            .bind(idempotency_key)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if existing.is_some() {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let tenant = sqlx::query(
+            "select max_runs_per_minute
+             from tenants
+             where id = $1
+             for update",
+        )
+        .bind(tenant_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        if let Some(limit) = tenant.get::<Option<i32>, _>("max_runs_per_minute") {
+            let recent_runs: i64 = sqlx::query_scalar(
+                "select count(*)
+                 from runs
+                 where tenant_id = $1
+                   and run_at >= now() - interval '1 minute'",
+            )
+            .bind(tenant_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if recent_runs >= i64::from(limit) {
+                return Err(QuotaExceeded::RunsPerMinute { limit }.into());
+            }
+        }
         let row = sqlx::query(
             "insert into runs
                (tenant_id, script_id, script_version_id, trigger_id, scheduled_for, chain_depth, payload, idempotency_key)
@@ -412,8 +490,9 @@ impl PgStore {
         .bind(chain_depth as i32)
         .bind(payload)
         .bind(idempotency_key)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(row.map(|r| r.get("id")))
     }
 
@@ -449,11 +528,26 @@ impl PgStore {
     /// setting `status = leased` and a lease deadline. `SKIP LOCKED` means
     /// N dispatcher nodes cooperate for free — each just takes whatever
     /// isn't already locked by another node's in-flight transaction.
+    ///
     /// Leases due `pending` runs, skipping any whose script is already at
     /// `scripts.max_concurrency` in-flight runs (`leased` + `running`).
-    /// The per-script cap is enforced under a row lock on each leased
-    /// script, so concurrent dispatcher nodes can't both race past the
-    /// same script's remaining capacity in one tick.
+    /// The per-script cap is enforced under a row lock on each candidate
+    /// script (see the locking loop below), so concurrent dispatcher nodes
+    /// can't both race past the same script's remaining capacity in one
+    /// tick — that guarantee is airtight.
+    ///
+    /// Eligibility also checks two per-tenant quotas: `max_concurrent_runs`
+    /// across every script the tenant owns, and `max_cpu_seconds_per_day`
+    /// against trailing-24h `runs.duration_ms`. Unlike `max_concurrency`,
+    /// these are snapshot-based, not airtight: the `for update of r, t skip
+    /// locked` lock on `due` prevents two nodes from leasing the exact same
+    /// run row, but doesn't stop them from each reading the same stale
+    /// tenant in-flight/CPU count for *different* rows of the same tenant
+    /// and both leasing against it — the same class of best-effort gap
+    /// `max_concurrency` had before it got the script-locking loop. Making
+    /// tenant quotas equally airtight would need the same kind of
+    /// incremental per-tenant locking loop; not done here since these are
+    /// soft resource guards, not a security boundary.
     pub async fn lease_pending_runs(
         &self,
         owner: &str,
@@ -521,26 +615,58 @@ impl PgStore {
                   and script_id = any($4::uuid[])
                 group by script_id
              ),
+             tenant_in_flight as (
+               select tenant_id, count(*) as n
+               from runs
+               where status in ('leased', 'running')
+               group by tenant_id
+             ),
+             cpu_24h as (
+               select tenant_id, coalesce(sum(duration_ms), 0) as used_ms
+               from runs
+               where duration_ms is not null
+                 and finished_at >= now() - interval '24 hours'
+               group by tenant_id
+             ),
              ranked as (
                 select r.id,
-                       row_number() over (partition by r.script_id order by r.run_at) as rn,
-                       s.max_concurrency - coalesce(f.n, 0) as capacity
+                       row_number() over (partition by r.script_id order by r.run_at) as script_rn,
+                       row_number() over (partition by r.tenant_id order by r.run_at) as tenant_rn,
+                       s.max_concurrency - coalesce(f.n, 0) as script_capacity,
+                       case
+                           when t.max_concurrent_runs is null then null
+                           else t.max_concurrent_runs - coalesce(tf.n, 0)
+                       end as tenant_capacity,
+                       coalesce(c.used_ms, 0) as used_ms,
+                       t.max_cpu_seconds_per_day
                 from runs r
                 join scripts s on s.id = r.script_id
+                join tenants t on t.id = r.tenant_id
                 left join in_flight f on f.script_id = r.script_id
+                left join tenant_in_flight tf on tf.tenant_id = r.tenant_id
+                left join cpu_24h c on c.tenant_id = r.tenant_id
                 where r.status = 'pending'
                   and r.run_at <= now()
                   and r.script_id = any($4::uuid[])
              ),
              eligible as (
-                select id from ranked where rn <= capacity
+                select id
+                from ranked
+                where script_rn <= script_capacity
+                  and (tenant_capacity is null or tenant_rn <= tenant_capacity)
+                  and (
+                       max_cpu_seconds_per_day is null
+                       or used_ms < max_cpu_seconds_per_day * 1000
+                  )
              ),
              due as (
-                select id from runs
-                where id in (select id from eligible)
-                order by run_at
+                select r.id
+                from runs r
+                join tenants t on t.id = r.tenant_id
+                where r.id in (select id from eligible)
+                order by r.run_at
                 limit $3
-                for update skip locked
+                for update of r, t skip locked
              )
              update runs set status = 'leased', lease_owner = $1,
                     lease_expires_at = now() + make_interval(secs => $2)

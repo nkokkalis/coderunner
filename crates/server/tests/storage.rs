@@ -20,7 +20,7 @@
 
 use chrono::{DateTime, Utc};
 use coderunner_core::{MisfirePolicy, OverlapPolicy, RunLimits, RunStatus, TriggerKind};
-use coderunner_server::storage::PgStore;
+use coderunner_server::storage::{PgStore, QuotaExceeded, TenantResourceQuotas};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Barrier;
@@ -399,6 +399,227 @@ async fn lease_pending_runs_never_exceeds_max_concurrency_across_concurrent_node
         .filter(|run| matches!(run.status, RunStatus::Leased | RunStatus::Running))
         .count();
     assert_eq!(in_flight, 1);
+}
+
+#[tokio::test]
+async fn tenant_runs_per_minute_quota_rejects_new_run_creation_but_not_idempotent_retries() {
+    let store = store().await;
+    let tenant_id = fresh_tenant(&store).await;
+    let (script_id, version_id) = fresh_script(&store, tenant_id).await;
+    store
+        .set_tenant_resource_quotas(
+            tenant_id,
+            TenantResourceQuotas {
+                max_runs_per_minute: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let key = format!("rpm-{}", Uuid::new_v4());
+    assert!(store
+        .insert_pending_run(
+            tenant_id,
+            script_id,
+            version_id,
+            None,
+            None,
+            0,
+            serde_json::json!({}),
+            &key,
+        )
+        .await
+        .unwrap()
+        .is_some());
+
+    assert!(store
+        .insert_pending_run(
+            tenant_id,
+            script_id,
+            version_id,
+            None,
+            None,
+            0,
+            serde_json::json!({}),
+            &key,
+        )
+        .await
+        .unwrap()
+        .is_none());
+
+    let err = store
+        .insert_pending_run(
+            tenant_id,
+            script_id,
+            version_id,
+            None,
+            None,
+            0,
+            serde_json::json!({}),
+            &format!("rpm-{}", Uuid::new_v4()),
+        )
+        .await
+        .unwrap_err();
+    match err {
+        coderunner_server::storage::StoreError::QuotaExceeded(QuotaExceeded::RunsPerMinute {
+            limit,
+        }) => assert_eq!(limit, 1),
+        other => panic!("expected runs/minute quota error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn tenant_concurrent_run_quota_caps_leases_across_scripts() {
+    let store = store().await;
+    let tenant_id = fresh_tenant(&store).await;
+    let (script_a, version_a) = fresh_script(&store, tenant_id).await;
+    let (script_b, version_b) = fresh_script(&store, tenant_id).await;
+    store
+        .set_tenant_resource_quotas(
+            tenant_id,
+            TenantResourceQuotas {
+                max_concurrent_runs: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let run_a = store
+        .insert_pending_run(
+            tenant_id,
+            script_a,
+            version_a,
+            None,
+            None,
+            0,
+            serde_json::json!({}),
+            &format!("tenant-cap-a-{}", Uuid::new_v4()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let run_b = store
+        .insert_pending_run(
+            tenant_id,
+            script_b,
+            version_b,
+            None,
+            None,
+            0,
+            serde_json::json!({}),
+            &format!("tenant-cap-b-{}", Uuid::new_v4()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let leased = store
+        .lease_pending_runs("node-a", 30, 10_000)
+        .await
+        .unwrap();
+    let leased_for_tenant: Vec<_> = leased
+        .iter()
+        .filter(|r| r.id == run_a || r.id == run_b)
+        .collect();
+    assert_eq!(leased_for_tenant.len(), 1);
+
+    let none_left = store
+        .lease_pending_runs("node-b", 30, 10_000)
+        .await
+        .unwrap();
+    assert!(!none_left.iter().any(|r| r.id == run_a || r.id == run_b));
+
+    store
+        .finish_run(
+            leased_for_tenant[0].id,
+            RunStatus::Succeeded,
+            Some(1),
+            Some(1),
+            Some(serde_json::json!(null)),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let other_id = if leased_for_tenant[0].id == run_a {
+        run_b
+    } else {
+        run_a
+    };
+    let after_finish = store
+        .lease_pending_runs("node-a", 30, 10_000)
+        .await
+        .unwrap();
+    assert!(after_finish.iter().any(|r| r.id == other_id));
+}
+
+#[tokio::test]
+async fn tenant_cpu_seconds_per_day_quota_blocks_new_leases_once_spent() {
+    let store = store().await;
+    let tenant_id = fresh_tenant(&store).await;
+    let (script_id, version_id) = fresh_script(&store, tenant_id).await;
+    store
+        .set_tenant_resource_quotas(
+            tenant_id,
+            TenantResourceQuotas {
+                max_cpu_seconds_per_day: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let spent_run = store
+        .insert_pending_run(
+            tenant_id,
+            script_id,
+            version_id,
+            None,
+            None,
+            0,
+            serde_json::json!({}),
+            &format!("cpu-spent-{}", Uuid::new_v4()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .finish_run(
+            spent_run,
+            RunStatus::Succeeded,
+            Some(1_000),
+            Some(1),
+            Some(serde_json::json!(null)),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let queued_run = store
+        .insert_pending_run(
+            tenant_id,
+            script_id,
+            version_id,
+            None,
+            None,
+            0,
+            serde_json::json!({}),
+            &format!("cpu-next-{}", Uuid::new_v4()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let leased = store
+        .lease_pending_runs("node-a", 30, 10_000)
+        .await
+        .unwrap();
+    assert!(
+        !leased.iter().any(|r| r.id == queued_run),
+        "run should stay pending once the tenant has already spent its daily CPU budget"
+    );
 }
 
 #[tokio::test]

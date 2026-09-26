@@ -9,9 +9,9 @@
 > divergences: no `POST /v1/scripts/{id}/test` dry-run endpoint or
 > `POST /v1/runs/{id}/cancel` exist; the adversarial `.luau` corpus described
 > under "Verification" was never built as a separate suite (its cases are
-> covered individually across the unit/integration tests instead); rate
-> limiting and per-tenant quotas remain unimplemented (tracked in
-> README.md's "Known limitations").
+> covered individually across the unit/integration tests instead); later
+> rate limiting and per-tenant quota work also landed after this draft, so
+> prefer `README.md` and the current code for exact behavior.
 
 # coderunner — a Rust service for running untrusted Luau on cron, intervals, and events
 
@@ -278,7 +278,9 @@ Metrics: `runs_total{status}`, `run_duration_seconds`, `run_queue_delay_seconds`
 `lease_expired_total`. Traces span API → run → each capability call.
 
 Quotas per tenant: concurrent runs, runs/minute, total CPU-seconds/day, KV bytes,
-log bytes/run. Enforced at lease time and in the broker.
+log bytes/run. These quotas are unlimited by default: the tenant-level columns are
+nullable, and `NULL` means "no cap configured yet". Run-creation quotas are enforced
+when inserting runs; execution quotas are enforced at lease time and in the broker.
 
 ## Milestones
 
