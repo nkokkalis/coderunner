@@ -10,7 +10,7 @@ use axum::http::{Request, StatusCode};
 use coderunner_server::api::{router, AppState};
 use coderunner_server::compiler::Compiler;
 use coderunner_server::rate_limit::{RateLimitConfig, RateLimiter};
-use coderunner_server::storage::PgStore;
+use coderunner_server::storage::{PgStore, TenantResourceQuotas};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -267,6 +267,70 @@ async fn manual_run_is_idempotent_on_client_supplied_key() {
         .await
         .unwrap();
     assert_eq!(second.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn manual_run_returns_429_when_tenant_run_creation_quota_is_exhausted() {
+    let (app, store, key) = test_app().await;
+    let tenant_id = store.authenticate_api_key(&key).await.unwrap().unwrap();
+    store
+        .set_tenant_resource_quotas(
+            tenant_id,
+            TenantResourceQuotas {
+                max_runs_per_minute: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let create = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/scripts",
+            Some(&key),
+            Some(serde_json::json!({"name": "quota-run"})),
+        ))
+        .await
+        .unwrap();
+    let id = body_json(create).await["id"].as_str().unwrap().to_string();
+    app.clone()
+        .oneshot(req(
+            "POST",
+            &format!("/v1/scripts/{id}/versions"),
+            Some(&key),
+            Some(serde_json::json!({"source": "return 1"})),
+        ))
+        .await
+        .unwrap();
+
+    let first = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/v1/scripts/{id}/run"),
+            Some(&key),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+
+    let limited = app
+        .oneshot(req(
+            "POST",
+            &format!("/v1/scripts/{id}/run"),
+            Some(&key),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        body_json(limited).await["error"],
+        "run creation rate quota exceeded for this tenant; try again later"
+    );
 }
 
 #[tokio::test]

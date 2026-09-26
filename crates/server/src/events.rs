@@ -19,7 +19,7 @@ use coderunner_core::CHAIN_DEPTH_HEADER;
 use futures::StreamExt;
 use std::time::Duration;
 
-use crate::storage::PgStore;
+use crate::storage::{PgStore, QuotaExceeded, StoreError};
 
 const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(30);
@@ -212,7 +212,19 @@ async fn handle_message(store: &PgStore, message: &async_nats::jetstream::Messag
             )
             .await
         {
-            tracing::error!(trigger_id = %trigger.id, error = %e, "failed to insert run for event trigger");
+            match e {
+                StoreError::QuotaExceeded(QuotaExceeded::RunsPerMinute { limit }) => {
+                    tracing::warn!(
+                        trigger_id = %trigger.id,
+                        tenant_id = %script.tenant_id,
+                        limit,
+                        "tenant run creation quota blocked event-triggered run"
+                    );
+                }
+                other => {
+                    tracing::error!(trigger_id = %trigger.id, error = %other, "failed to insert run for event trigger");
+                }
+            }
         }
     }
 }

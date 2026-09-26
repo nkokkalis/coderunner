@@ -120,7 +120,8 @@ cargo test -p coderunner-runner
 
 # Real Postgres (docker compose up -d postgres first), single-threaded —
 # lease_pending_runs is deliberately global, so parallel tests in this
-# binary can lease each other's freshly-inserted rows:
+# binary can lease each other's freshly-inserted rows. Tenant quota
+# columns are nullable: unset means unlimited-by-default.
 DATABASE_URL=postgres://postgres:dev@localhost:5432/coderunner \
   cargo test -p coderunner-server -- --test-threads=1
 
@@ -304,9 +305,6 @@ the image these workflows now scan on every build.
 See `SECURITY.md` for the vulnerability reporting process.
 
 ## Known limitations (not fixed, flagged deliberately rather than silently)
-- **No per-tenant resource quotas** (concurrent runs across all of a
-  tenant's scripts, runs/minute, CPU-seconds/day) — only the per-script
-  `max_concurrency` above.
 - **Log retention has no partitioning/cleanup job.** `run_logs` grows
   unbounded; the architecture plan called for daily partitioning plus a
   retention job, neither of which exists yet.

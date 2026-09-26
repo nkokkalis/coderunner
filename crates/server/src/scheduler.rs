@@ -23,7 +23,7 @@ use coderunner_core::{RunStatus, TriggerKind};
 use coderunner_proto::{CapReq, CapResult, LogLevel};
 
 use crate::broker::Broker;
-use crate::storage::{PgStore, StoreError};
+use crate::storage::{PgStore, QuotaExceeded, StoreError};
 use crate::supervisor::{RunObserver, RunRequest, Supervisor};
 
 #[derive(Clone)]
@@ -249,7 +249,7 @@ pub async fn materializer_tick(
 
         for occurrence in &resolution.backfill {
             let key = scheduled_idempotency_key(trigger.id, *occurrence);
-            let inserted = store
+            match store
                 .insert_pending_run(
                     script.tenant_id,
                     script.id,
@@ -260,9 +260,20 @@ pub async fn materializer_tick(
                     serde_json::json!({}),
                     &key,
                 )
-                .await?;
-            if inserted.is_some() {
-                created += 1;
+                .await
+            {
+                Ok(Some(_)) => created += 1,
+                Ok(None) => {}
+                Err(StoreError::QuotaExceeded(QuotaExceeded::RunsPerMinute { limit })) => {
+                    tracing::warn!(
+                        trigger_id = %trigger.id,
+                        tenant_id = %script.tenant_id,
+                        limit,
+                        "tenant run creation quota blocked scheduled run creation"
+                    );
+                    break;
+                }
+                Err(e) => return Err(e),
             }
         }
 
