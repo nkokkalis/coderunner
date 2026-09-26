@@ -19,7 +19,7 @@ use coderunner_core::CHAIN_DEPTH_HEADER;
 use futures::StreamExt;
 use std::time::Duration;
 
-use crate::storage::{PgStore, QuotaExceeded, StoreError};
+use crate::storage::{PgStore, StoreError};
 
 const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(30);
@@ -213,7 +213,7 @@ async fn handle_message(store: &PgStore, message: &async_nats::jetstream::Messag
             .await
         {
             match e {
-                StoreError::QuotaExceeded(QuotaExceeded::RunsPerMinute { limit }) => {
+                StoreError::RunsPerMinuteQuotaExceeded { limit } => {
                     tracing::warn!(
                         trigger_id = %trigger.id,
                         tenant_id = %script.tenant_id,

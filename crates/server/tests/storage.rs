@@ -21,7 +21,7 @@
 use chrono::{DateTime, Days, Utc};
 use coderunner_core::{MisfirePolicy, OverlapPolicy, RunLimits, RunStatus, TriggerKind};
 use coderunner_server::scheduler::{retention_tick, SchedulerConfig};
-use coderunner_server::storage::{PgStore, QuotaExceeded, TenantResourceQuotas};
+use coderunner_server::storage::{PgStore, TenantResourceQuotas};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Barrier;
@@ -67,17 +67,16 @@ async fn fresh_script(store: &PgStore, tenant_id: Uuid) -> (Uuid, Uuid) {
     (script_id, version_id)
 }
 
-fn run_logs_partition_name(day: chrono::NaiveDate) -> String {
-    format!("run_logs_p{}", day.format("%Y%m%d"))
-}
-
 async fn drop_run_logs_partition_if_exists(store: &PgStore, day: chrono::NaiveDate) {
-    let sql = format!("drop table if exists \"{}\"", run_logs_partition_name(day));
+    let sql = format!(
+        "drop table if exists \"{}\"",
+        coderunner_server::storage::run_logs_partition_name(day)
+    );
     sqlx::query(&sql).execute(store.pool()).await.unwrap();
 }
 
 async fn run_logs_partition_exists(store: &PgStore, day: chrono::NaiveDate) -> bool {
-    let name = run_logs_partition_name(day);
+    let name = coderunner_server::storage::run_logs_partition_name(day);
     let row: (Option<String>,) = sqlx::query_as("select to_regclass($1)::text")
         .bind(name)
         .fetch_one(store.pool())
@@ -527,9 +526,9 @@ async fn tenant_runs_per_minute_quota_rejects_new_run_creation_but_not_idempoten
         .await
         .unwrap_err();
     match err {
-        coderunner_server::storage::StoreError::QuotaExceeded(QuotaExceeded::RunsPerMinute {
-            limit,
-        }) => assert_eq!(limit, 1),
+        coderunner_server::storage::StoreError::RunsPerMinuteQuotaExceeded { limit } => {
+            assert_eq!(limit, 1)
+        }
         other => panic!("expected runs/minute quota error, got {other:?}"),
     }
 }

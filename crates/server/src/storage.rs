@@ -31,8 +31,13 @@ pub enum StoreError {
     Db(#[from] sqlx::Error),
     #[error("not found")]
     NotFound,
-    #[error(transparent)]
-    QuotaExceeded(#[from] QuotaExceeded),
+    // Only `max_runs_per_minute` is ever checked eagerly (at insert time,
+    // where a caller can act on an immediate error). `max_concurrent_runs`
+    // and `max_cpu_seconds_per_day` are enforced at lease time instead (see
+    // `PgStore::lease_pending_runs`): an over-quota run just stays pending
+    // until capacity frees up, so they never need an error variant here.
+    #[error("tenant runs/minute quota exceeded (limit {limit})")]
+    RunsPerMinuteQuotaExceeded { limit: i32 },
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -44,16 +49,6 @@ pub struct TenantResourceQuotas {
     pub max_concurrent_runs: Option<i32>,
     pub max_runs_per_minute: Option<i32>,
     pub max_cpu_seconds_per_day: Option<i64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum QuotaExceeded {
-    #[error("tenant concurrent run quota exceeded (limit {limit})")]
-    ConcurrentRuns { limit: i32 },
-    #[error("tenant runs/minute quota exceeded (limit {limit})")]
-    RunsPerMinute { limit: i32 },
-    #[error("tenant CPU-seconds/day quota exceeded (limit {limit})")]
-    CpuSecondsPerDay { limit: i64 },
 }
 
 #[derive(Clone)]
@@ -451,17 +446,25 @@ impl PgStore {
             tx.commit().await?;
             return Ok(None);
         }
-        let tenant = sqlx::query(
-            "select max_runs_per_minute
-             from tenants
-             where id = $1
-             for update",
-        )
-        .bind(tenant_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(StoreError::NotFound)?;
-        if let Some(limit) = tenant.get::<Option<i32>, _>("max_runs_per_minute") {
+        // Unlocked read first: the common case is no quota configured at
+        // all, and taking a row lock on every insert would serialize every
+        // concurrent run-creation request for a tenant on this hot path for
+        // zero benefit when there's nothing to enforce. Only escalate to a
+        // lock (below) once a limit is actually configured.
+        let max_runs_per_minute: Option<i32> =
+            sqlx::query_scalar("select max_runs_per_minute from tenants where id = $1")
+                .bind(tenant_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+        if let Some(limit) = max_runs_per_minute {
+            // Re-fetch under a lock so concurrent inserts for this tenant
+            // serialize here — needed for the count check below to mean
+            // anything under concurrency.
+            sqlx::query("select 1 from tenants where id = $1 for update")
+                .bind(tenant_id)
+                .fetch_one(&mut *tx)
+                .await?;
             let recent_runs: i64 = sqlx::query_scalar(
                 "select count(*)
                  from runs
@@ -472,7 +475,7 @@ impl PgStore {
             .fetch_one(&mut *tx)
             .await?;
             if recent_runs >= i64::from(limit) {
-                return Err(QuotaExceeded::RunsPerMinute { limit }.into());
+                return Err(StoreError::RunsPerMinuteQuotaExceeded { limit });
             }
         }
         let row = sqlx::query(
@@ -567,8 +570,14 @@ impl PgStore {
         let mut locked_script_ids: Vec<ScriptId> = Vec::new();
         let mut remaining_capacity = 0_i64;
 
+        // Locks a batch of due scripts per round trip (rather than one at a
+        // time) — `limit` due scripts is always enough to cover `limit`
+        // capacity, so the common case finishes in a single query. Still
+        // loops if a batch turns out to be all zero-capacity (fully busy)
+        // scripts, since `for update ... skip locked` only skips rows
+        // already locked elsewhere, not ones that turn out unhelpful here.
         while remaining_capacity < limit {
-            let Some(row) = sqlx::query(
+            let rows = sqlx::query(
                 "with due_scripts as (
                     select r.script_id, min(r.run_at) as first_run_at
                     from runs r
@@ -588,18 +597,21 @@ impl PgStore {
                  join scripts s on s.id = d.script_id
                  left join in_flight f on f.script_id = s.id
                  order by d.first_run_at
-                 limit 1
+                 limit $2
                  for update of s skip locked",
             )
             .bind(&locked_script_ids)
-            .fetch_optional(&mut *tx)
-            .await?
-            else {
-                break;
-            };
+            .bind(limit)
+            .fetch_all(&mut *tx)
+            .await?;
 
-            locked_script_ids.push(row.get("id"));
-            remaining_capacity += row.get::<i64, _>("capacity");
+            if rows.is_empty() {
+                break;
+            }
+            for row in rows {
+                locked_script_ids.push(row.get("id"));
+                remaining_capacity += row.get::<i64, _>("capacity");
+            }
         }
 
         if locked_script_ids.is_empty() {
@@ -936,7 +948,7 @@ fn script_from_row(row: &sqlx::postgres::PgRow) -> Script {
     }
 }
 
-fn run_logs_partition_name(day: NaiveDate) -> String {
+pub fn run_logs_partition_name(day: NaiveDate) -> String {
     format!("run_logs_p{}", day.format("%Y%m%d"))
 }
 

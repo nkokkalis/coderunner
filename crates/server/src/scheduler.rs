@@ -25,7 +25,7 @@ use coderunner_core::{RunStatus, TriggerKind};
 use coderunner_proto::{CapReq, CapResult, LogLevel};
 
 use crate::broker::Broker;
-use crate::storage::{PgStore, QuotaExceeded, StoreError};
+use crate::storage::{PgStore, StoreError};
 use crate::supervisor::{RunObserver, RunRequest, Supervisor};
 
 #[derive(Clone)]
@@ -235,7 +235,7 @@ pub async fn materializer_tick(
         // max_concurrency may leave the extra run pending. next_run_at
         // still advances below either way — Skip means "don't stack up",
         // not "pause forever".
-        if matches!(trigger.overlap_policy, coderunner_core::OverlapPolicy::Skip) {
+        if trigger.overlap_policy == coderunner_core::OverlapPolicy::Skip {
             match store.trigger_has_active_run(trigger.id).await {
                 Ok(true) => {
                     store
@@ -267,7 +267,7 @@ pub async fn materializer_tick(
             {
                 Ok(Some(_)) => created += 1,
                 Ok(None) => {}
-                Err(StoreError::QuotaExceeded(QuotaExceeded::RunsPerMinute { limit })) => {
+                Err(StoreError::RunsPerMinuteQuotaExceeded { limit }) => {
                     tracing::warn!(
                         trigger_id = %trigger.id,
                         tenant_id = %script.tenant_id,

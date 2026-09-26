@@ -18,7 +18,7 @@ use coderunner_core::{MisfirePolicy, OverlapPolicy, RunLimits, ScriptId, Trigger
 use crate::auth::AuthedTenant;
 use crate::compiler::Compiler;
 use crate::rate_limit::RateLimiter;
-use crate::storage::{PgStore, QuotaExceeded, StoreError};
+use crate::storage::{PgStore, StoreError};
 
 /// Deliberately just store + compiler: the API only ever creates rows
 /// (scripts, versions, triggers, pending runs) — it never touches the
@@ -66,24 +66,9 @@ impl From<StoreError> for ApiError {
     fn from(e: StoreError) -> Self {
         match e {
             StoreError::NotFound => ApiError(StatusCode::NOT_FOUND, "not found".to_string()),
-            // Only `RunsPerMinute` is ever actually raised through this path today —
-            // `insert_pending_run` checks it eagerly so a caller gets an immediate,
-            // actionable 429. `ConcurrentRuns`/`CpuSecondsPerDay` are enforced at
-            // lease time instead (see `PgStore::lease_pending_runs`): an over-quota
-            // run just stays `pending` until capacity frees up, the same "wait,
-            // don't reject" semantics `scripts.max_concurrency` already used. These
-            // two arms exist so this match stays exhaustive if that ever changes.
-            StoreError::QuotaExceeded(QuotaExceeded::RunsPerMinute { .. }) => ApiError(
+            StoreError::RunsPerMinuteQuotaExceeded { .. } => ApiError(
                 StatusCode::TOO_MANY_REQUESTS,
                 "run creation rate quota exceeded for this tenant; try again later".to_string(),
-            ),
-            StoreError::QuotaExceeded(QuotaExceeded::ConcurrentRuns { .. }) => ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                "concurrent run quota exceeded for this tenant; try again later".to_string(),
-            ),
-            StoreError::QuotaExceeded(QuotaExceeded::CpuSecondsPerDay { .. }) => ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                "CPU-seconds/day quota exceeded for this tenant; try again later".to_string(),
             ),
             StoreError::Db(e) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }

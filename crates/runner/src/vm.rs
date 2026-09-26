@@ -70,11 +70,11 @@ struct BudgetState {
 
 /// Tracks the true peak of `Lua::used_memory()` across a run, not just its
 /// value at the end. Luau's interrupt hook (already used for the deadline
-/// check below) fires on every loop back-edge and function call, which is
-/// exactly the granularity we need: cheap enough to sample on every hit,
-/// frequent enough to catch a script that allocates heavily and frees
-/// before returning. `used_memory()` is public, safe mlua API — no need to
-/// reach into Luau's allocator internals to get this.
+/// check below) fires on every loop back-edge and function call — frequent
+/// enough that the call site throttles actual sampling to every 64th hit,
+/// which still catches a script that allocates heavily and frees before
+/// returning. `used_memory()` is public, safe mlua API — no need to reach
+/// into Luau's allocator internals to get this.
 fn sample_mem_peak(lua: &Lua, peak: &Cell<usize>) {
     peak.set(peak.get().max(lua.used_memory()));
 }
@@ -163,8 +163,18 @@ fn run_inner(
 
         let deadline = Instant::now() + Duration::from_millis(limits.timeout_ms);
         let mem_peak_for_interrupt = Rc::clone(&mem_peak);
+        // Memory changes gradually relative to how often this interrupt
+        // fires (every loop back-edge and function call), so sampling on
+        // every single hit is more overhead than a peak signal needs —
+        // once every 64 hits still catches any allocation spike lasting
+        // more than a handful of iterations. The deadline/cancel checks
+        // below stay unthrottled: those must never miss a hit.
+        let interrupt_count = Cell::new(0u32);
         lua.set_interrupt(move |lua| {
-            sample_mem_peak(lua, &mem_peak_for_interrupt);
+            interrupt_count.set(interrupt_count.get().wrapping_add(1));
+            if interrupt_count.get().is_multiple_of(64) {
+                sample_mem_peak(lua, &mem_peak_for_interrupt);
+            }
             if Instant::now() >= deadline {
                 Err(mlua::Error::RuntimeError(
                     "run exceeded its deadline".to_string(),
