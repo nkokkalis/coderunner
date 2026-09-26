@@ -304,12 +304,6 @@ the image these workflows now scan on every build.
 See `SECURITY.md` for the vulnerability reporting process.
 
 ## Known limitations (not fixed, flagged deliberately rather than silently)
-
-- **`mem_peak_bytes` is sampled once at the end of a run**, not tracked
-  at its true peak (which would need periodic sampling or an allocator
-  hook). Still far more useful than the alternative of not reporting it
-  at all, which is what an early version of this did — see
-  `crates/runner/src/vm.rs`.
 - **`overlap_policy` is only half-enforced.** `Skip` is wired up (won't
   materialize a new run while a previous one for that trigger is still
   `pending`/`leased`/`running`) and `max_concurrency` is enforced at

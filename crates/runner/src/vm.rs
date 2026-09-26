@@ -10,7 +10,8 @@
 //! `tests/adversarial.rs` exercises the same `execute()` entry point the
 //! real worker loop calls.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -65,6 +66,17 @@ fn json_depth_ok(v: &serde_json::Value, remaining: u32) -> bool {
 struct BudgetState {
     stats: RunStats,
     limits: RunLimits,
+}
+
+/// Tracks the true peak of `Lua::used_memory()` across a run, not just its
+/// value at the end. Luau's interrupt hook (already used for the deadline
+/// check below) fires on every loop back-edge and function call, which is
+/// exactly the granularity we need: cheap enough to sample on every hit,
+/// frequent enough to catch a script that allocates heavily and frees
+/// before returning. `used_memory()` is public, safe mlua API — no need to
+/// reach into Luau's allocator internals to get this.
+fn sample_mem_peak(lua: &Lua, peak: &Cell<usize>) {
+    peak.set(peak.get().max(lua.used_memory()));
 }
 
 /// Run one script to completion (or failure). Never panics on script
@@ -122,6 +134,8 @@ fn run_inner(
         };
     }
 
+    let mem_peak = Rc::new(Cell::new(lua.used_memory()));
+
     let broker = RefCell::new(broker);
 
     let payload_value: serde_json::Value = match serde_json::from_slice(payload_json) {
@@ -148,7 +162,9 @@ fn run_inner(
         lua.sandbox(true)?;
 
         let deadline = Instant::now() + Duration::from_millis(limits.timeout_ms);
-        lua.set_interrupt(move |_| {
+        let mem_peak_for_interrupt = Rc::clone(&mem_peak);
+        lua.set_interrupt(move |lua| {
+            sample_mem_peak(lua, &mem_peak_for_interrupt);
             if Instant::now() >= deadline {
                 Err(mlua::Error::RuntimeError(
                     "run exceeded its deadline".to_string(),
@@ -168,13 +184,8 @@ fn run_inner(
         Ok(chunk.call(lua_payload))
     });
 
-    // Sampled once at the end rather than tracked at its true peak (which
-    // would need periodic sampling or an allocator hook) — still far more
-    // useful than the alternative of always reporting 0. mlua's
-    // used_memory() reflects the Luau GC heap size, which only trends
-    // downward on collection, so end-of-run is a reasonable lower-bound
-    // proxy for peak in practice.
-    state.borrow_mut().stats.mem_peak_bytes = lua.used_memory();
+    sample_mem_peak(&lua, &mem_peak);
+    state.borrow_mut().stats.mem_peak_bytes = mem_peak.get();
 
     let result = match result {
         Ok(inner) => inner,
@@ -523,18 +534,41 @@ mod tests {
     }
 
     #[test]
-    fn mem_peak_bytes_is_populated_not_left_at_zero() {
-        // Regression guard: mem_peak_bytes was silently always 0 until
-        // this test existed — nothing sampled lua.used_memory() anywhere.
-        let out = run(
-            "local t = {} for i = 1, 1000 do t[i] = tostring(i) end return #t",
+    fn mem_peak_bytes_reflects_allocation_during_run_not_just_at_end() {
+        // Regression guard for sampling only at run end: a script that
+        // allocates heavily and then drops its own reference (`t = nil`)
+        // before returning could report a peak close to a trivial baseline
+        // if nothing sampled memory usage *during* the run — Luau's
+        // incremental GC can shrink used_memory() well before the final
+        // sample point. Interrupt-based sampling (see `sample_mem_peak`)
+        // catches the allocation while it's live.
+        let baseline = run("return 1", &serde_json::json!(null), RunLimits::default());
+        let heavy = run(
+            r#"
+            local t = {}
+            for i = 1, 20000 do
+                t[i] = { i, i + 1, i + 2, i + 3, tostring(i) }
+            end
+            t = nil
+            return 1
+            "#,
             &serde_json::json!(null),
             RunLimits::default(),
         );
-        assert!(matches!(out.outcome, RunOutcome::Succeeded { .. }));
         assert!(
-            out.stats.mem_peak_bytes > 0,
-            "expected non-zero memory usage after allocating 1000 strings"
+            matches!(baseline.outcome, RunOutcome::Succeeded { .. }),
+            "expected baseline run to succeed"
+        );
+        assert!(
+            matches!(heavy.outcome, RunOutcome::Succeeded { .. }),
+            "expected heavy-allocation run to succeed"
+        );
+        assert!(
+            heavy.stats.mem_peak_bytes > baseline.stats.mem_peak_bytes + (1 << 20),
+            "expected the heavy-allocation run to report a meaningfully higher peak \
+             than the baseline, baseline={} heavy={}",
+            baseline.stats.mem_peak_bytes,
+            heavy.stats.mem_peak_bytes
         );
     }
 
