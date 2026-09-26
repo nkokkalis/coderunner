@@ -16,8 +16,8 @@ use uuid::Uuid;
 
 async fn broker() -> (Broker, PgStore) {
     let url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://postgres:dev@localhost:15432/coderunner".to_string());
-    let store = PgStore::connect(&url)
+        .unwrap_or_else(|_| "postgres://postgres:dev@localhost:5432/coderunner".to_string());
+    let store = PgStore::connect_with_max_connections(&url, 4)
         .await
         .expect("connect to test database");
     (Broker::new(store.clone()), store)
@@ -297,8 +297,10 @@ async fn emit_is_explicitly_denied_without_an_event_bus_configured() {
 #[tokio::test]
 async fn emit_publishes_to_the_tenant_scoped_subject_on_a_real_nats_server() {
     let url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://postgres:dev@localhost:15432/coderunner".to_string());
-    let store = PgStore::connect(&url).await.unwrap();
+        .unwrap_or_else(|_| "postgres://postgres:dev@localhost:5432/coderunner".to_string());
+    let store = PgStore::connect_with_max_connections(&url, 4)
+        .await
+        .unwrap();
     let script_id = fresh_script(&store).await;
     let tenant_id = store.get_script(script_id).await.unwrap().tenant_id;
 

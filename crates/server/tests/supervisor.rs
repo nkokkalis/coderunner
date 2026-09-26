@@ -31,8 +31,8 @@ fn runner_bin_path() -> PathBuf {
 
 async fn store() -> PgStore {
     let url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://postgres:dev@localhost:15432/coderunner".to_string());
-    PgStore::connect(&url)
+        .unwrap_or_else(|_| "postgres://postgres:dev@localhost:5432/coderunner".to_string());
+    PgStore::connect_with_max_connections(&url, 4)
         .await
         .expect("connect to test database")
 }

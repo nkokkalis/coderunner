@@ -304,18 +304,6 @@ the image these workflows now scan on every build.
 See `SECURITY.md` for the vulnerability reporting process.
 
 ## Known limitations (not fixed, flagged deliberately rather than silently)
-- **`overlap_policy` is only half-enforced.** `Skip` is wired up (won't
-  materialize a new run while a previous one for that trigger is still
-  `pending`/`leased`/`running`) and `max_concurrency` is enforced at
-  lease time for every script regardless of policy. `Queue` behaves the
-  same as the default today (both just wait on `max_concurrency`); `Allow`
-  is accepted and stored but doesn't yet do anything different from
-  `Skip` at materialization time — it should let runs stack instead of
-  skipping. The `max_concurrency` lease-time cap is also best-effort
-  under concurrent multi-node dispatch, not airtight (see the doc
-  comment on `PgStore::lease_pending_runs`): a true guarantee would need
-  a lock on the `scripts` row itself, which is real contention to pay
-  for a soft resource guard.
 - **No per-tenant resource quotas** (concurrent runs across all of a
   tenant's scripts, runs/minute, CPU-seconds/day) — only the per-script
   `max_concurrency` above.

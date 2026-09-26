@@ -227,9 +227,12 @@ pub async fn materializer_tick(
         };
 
         // OverlapPolicy::Skip: don't pile another run on top of one this
-        // trigger already has in flight. next_run_at still advances below
-        // either way — Skip means "don't stack up", not "pause forever".
-        if trigger.overlap_policy == coderunner_core::OverlapPolicy::Skip {
+        // trigger already has in flight. Allow and Queue both materialize
+        // normally here; Queue's distinction is only that lease-time
+        // max_concurrency may leave the extra run pending. next_run_at
+        // still advances below either way — Skip means "don't stack up",
+        // not "pause forever".
+        if matches!(trigger.overlap_policy, coderunner_core::OverlapPolicy::Skip) {
             match store.trigger_has_active_run(trigger.id).await {
                 Ok(true) => {
                     store

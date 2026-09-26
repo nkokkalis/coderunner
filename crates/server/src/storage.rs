@@ -42,8 +42,15 @@ pub struct PgStore {
 
 impl PgStore {
     pub async fn connect(database_url: &str) -> Result<Self> {
+        Self::connect_with_max_connections(database_url, 20).await
+    }
+
+    pub async fn connect_with_max_connections(
+        database_url: &str,
+        max_connections: u32,
+    ) -> Result<Self> {
         let pool = PgPoolOptions::new()
-            .max_connections(20)
+            .max_connections(max_connections)
             .connect(database_url)
             .await?;
         Ok(PgStore { pool })
@@ -444,38 +451,74 @@ impl PgStore {
     /// isn't already locked by another node's in-flight transaction.
     /// Leases due `pending` runs, skipping any whose script is already at
     /// `scripts.max_concurrency` in-flight runs (`leased` + `running`).
-    /// That cap is best-effort under concurrent multi-node dispatch, not
-    /// airtight: the in-flight count is computed and acted on in the same
-    /// statement, but two nodes racing this at the same instant could
-    /// each see the same count and both lease, overshooting the cap by a
-    /// small, bounded amount. Making it airtight would need a lock on the
-    /// `scripts` row itself, which is real contention to pay for a soft
-    /// resource guard rather than a security boundary — not worth it
-    /// here. `overlap_policy` (Skip/Allow/Queue) is accepted by the API
-    /// and stored, but only `max_concurrency` is enforced at lease time
-    /// so far; the finer Skip-vs-Queue distinction (skip creating a new
-    /// run at materialization time vs. always create one but let it wait
-    /// here) isn't wired up yet.
+    /// The per-script cap is enforced under a row lock on each leased
+    /// script, so concurrent dispatcher nodes can't both race past the
+    /// same script's remaining capacity in one tick.
     pub async fn lease_pending_runs(
         &self,
         owner: &str,
         lease_seconds: i64,
         limit: i64,
     ) -> Result<Vec<Run>> {
-        // `in_flight` is a snapshot at the start of this statement — it
+        // `in_flight` is a snapshot at the start of the lease query — it
         // does NOT update as rows get leased further down in the same
         // statement, so a plain `count < max_concurrency` filter would
         // let every pending run of a script pass independently, all
         // seeing the same stale count (caught by a test leasing 2 pending
         // runs on a max_concurrency=1 script in one call and getting
-        // both). `ranked`'s per-script row_number fixes that: it caps how
-        // many of a script's own pending runs this *batch* may take,
-        // rather than comparing each one to the same static count.
+        // both). `ranked`'s per-script row_number fixes that *within one
+        // statement*. The extra row lock on each candidate `scripts` row
+        // below makes the same guarantee hold across concurrent nodes too.
+        let mut tx = self.pool.begin().await?;
+        let mut locked_script_ids: Vec<ScriptId> = Vec::new();
+        let mut remaining_capacity = 0_i64;
+
+        while remaining_capacity < limit {
+            let Some(row) = sqlx::query(
+                "with due_scripts as (
+                    select r.script_id, min(r.run_at) as first_run_at
+                    from runs r
+                    where r.status = 'pending'
+                      and r.run_at <= now()
+                      and not (r.script_id = any($1::uuid[]))
+                    group by r.script_id
+                 ),
+                 in_flight as (
+                    select script_id, count(*) as n
+                    from runs
+                    where status in ('leased', 'running')
+                    group by script_id
+                 )
+                 select s.id, greatest(s.max_concurrency - coalesce(f.n, 0), 0) as capacity
+                 from due_scripts d
+                 join scripts s on s.id = d.script_id
+                 left join in_flight f on f.script_id = s.id
+                 order by d.first_run_at
+                 limit 1
+                 for update of s skip locked",
+            )
+            .bind(&locked_script_ids)
+            .fetch_optional(&mut *tx)
+            .await?
+            else {
+                break;
+            };
+
+            locked_script_ids.push(row.get("id"));
+            remaining_capacity += row.get::<i64, _>("capacity");
+        }
+
+        if locked_script_ids.is_empty() {
+            tx.commit().await?;
+            return Ok(Vec::new());
+        }
+
         let rows = sqlx::query(
             "with in_flight as (
                 select script_id, count(*) as n
                 from runs
                 where status in ('leased', 'running')
+                  and script_id = any($4::uuid[])
                 group by script_id
              ),
              ranked as (
@@ -485,7 +528,9 @@ impl PgStore {
                 from runs r
                 join scripts s on s.id = r.script_id
                 left join in_flight f on f.script_id = r.script_id
-                where r.status = 'pending' and r.run_at <= now()
+                where r.status = 'pending'
+                  and r.run_at <= now()
+                  and r.script_id = any($4::uuid[])
              ),
              eligible as (
                 select id from ranked where rn <= capacity
@@ -508,8 +553,10 @@ impl PgStore {
         .bind(owner)
         .bind(lease_seconds)
         .bind(limit)
-        .fetch_all(&self.pool)
+        .bind(&locked_script_ids)
+        .fetch_all(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(rows.iter().map(run_from_row).collect())
     }
 
