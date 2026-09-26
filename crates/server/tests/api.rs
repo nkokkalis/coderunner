@@ -7,9 +7,11 @@ use std::path::PathBuf;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use chrono::Utc;
 use coderunner_server::api::{router, AppState};
 use coderunner_server::compiler::Compiler;
 use coderunner_server::rate_limit::{RateLimitConfig, RateLimiter};
+use coderunner_server::scheduler::{retention_tick, SchedulerConfig};
 use coderunner_server::storage::{PgStore, TenantResourceQuotas};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -695,4 +697,143 @@ async fn webhook_rate_limit_returns_429_and_refills() {
         .await
         .unwrap();
     assert_eq!(refilled.status(), StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn run_logs_endpoint_survives_retention_cleanup_of_unrelated_old_data() {
+    let (app, store, key) = test_app().await;
+
+    let create = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/scripts",
+            Some(&key),
+            Some(serde_json::json!({"name": format!("logs-{}", Uuid::new_v4())})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let script_id = body_json(create).await["id"].as_str().unwrap().to_string();
+
+    let version = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/v1/scripts/{script_id}/versions"),
+            Some(&key),
+            Some(serde_json::json!({"source": "return 1"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(version.status(), StatusCode::CREATED);
+
+    let script = store.get_script(script_id.parse().unwrap()).await.unwrap();
+    let recent_run_id = store
+        .insert_pending_run(
+            script.tenant_id,
+            script.id,
+            script.active_version_id.unwrap(),
+            None,
+            None,
+            0,
+            serde_json::json!({}),
+            &format!("recent-{}", Uuid::new_v4()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .append_run_log(recent_run_id, "info", "recent log 1")
+        .await
+        .unwrap();
+    store
+        .append_run_log(recent_run_id, "info", "recent log 2")
+        .await
+        .unwrap();
+
+    let before = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            &format!("/v1/runs/{recent_run_id}/logs"),
+            Some(&key),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(before.status(), StatusCode::OK);
+    let before_body = body_json(before).await;
+    assert_eq!(before_body.as_array().unwrap().len(), 2);
+    assert_eq!(before_body[0]["message"], "recent log 1");
+    assert_eq!(before_body[1]["message"], "recent log 2");
+
+    let old_day = (Utc::now() - chrono::Duration::days(40)).date_naive();
+    store.ensure_run_logs_partition(old_day).await.unwrap();
+    let old_run_id = store
+        .insert_pending_run(
+            script.tenant_id,
+            script.id,
+            script.active_version_id.unwrap(),
+            None,
+            None,
+            0,
+            serde_json::json!({}),
+            &format!("old-{}", Uuid::new_v4()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("insert into run_logs (run_id, ts, level, message) values ($1, $2, $3, $4)")
+        .bind(old_run_id)
+        .bind(Utc::now() - chrono::Duration::days(40))
+        .bind("info")
+        .bind("expired log")
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let dropped = retention_tick(
+        &store,
+        &SchedulerConfig {
+            node_id: "node-a".to_string(),
+            materializer_batch: 100,
+            misfire_backfill_cap: 10,
+            dispatcher_batch: 100,
+            lease_seconds: 30,
+            reaper_batch: 100,
+            run_log_retention_days: 30,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(dropped >= 1);
+
+    let old_remaining: (i64,) = sqlx::query_as("select count(*) from run_logs where run_id = $1")
+        .bind(old_run_id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(old_remaining.0, 0);
+
+    let recent_remaining: (i64,) =
+        sqlx::query_as("select count(*) from run_logs where run_id = $1")
+            .bind(recent_run_id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(recent_remaining.0, 2);
+
+    let after = app
+        .oneshot(req(
+            "GET",
+            &format!("/v1/runs/{recent_run_id}/logs"),
+            Some(&key),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(after.status(), StatusCode::OK);
+    let after_body = body_json(after).await;
+    assert_eq!(after_body, before_body);
 }

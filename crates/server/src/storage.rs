@@ -14,7 +14,7 @@
 //! explicit `::type_name` cast rather than pulling `sqlx::Type` derives
 //! into `coderunner-core` just for this boundary.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Days, NaiveDate, Utc};
 use coderunner_core::ssrf::HostPolicy;
 use coderunner_core::{
     MisfirePolicy, OverlapPolicy, Run, RunId, RunLimits, RunStatus, Script, ScriptId,
@@ -772,6 +772,62 @@ impl PgStore {
         Ok(row.0)
     }
 
+    pub async fn ensure_run_logs_partition(&self, day: NaiveDate) -> Result<()> {
+        let start = day.and_hms_opt(0, 0, 0).expect("valid midnight").and_utc();
+        let end = day
+            .checked_add_days(Days::new(1))
+            .expect("next day")
+            .and_hms_opt(0, 0, 0)
+            .expect("valid midnight")
+            .and_utc();
+        let partition = run_logs_partition_name(day);
+        let sql = format!(
+            "create table if not exists {partition} partition of run_logs for values from ('{start}') to ('{end}')",
+            start = start.to_rfc3339(),
+            end = end.to_rfc3339(),
+        );
+        sqlx::query(&sql).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Retention works at whole-day granularity because the table is
+    /// partitioned by UTC day: partitions strictly before the cutoff day
+    /// are dropped, and the cutoff day itself is kept until it ages out
+    /// fully on the next pass.
+    pub async fn drop_run_logs_partitions_before(&self, cutoff: DateTime<Utc>) -> Result<usize> {
+        let rows = sqlx::query(
+            "select child.relname
+             from pg_inherits
+             join pg_class parent on parent.oid = pg_inherits.inhparent
+             join pg_namespace parent_ns on parent_ns.oid = parent.relnamespace
+             join pg_class child on child.oid = pg_inherits.inhrelid
+             join pg_namespace child_ns on child_ns.oid = child.relnamespace
+             where parent_ns.nspname = current_schema()
+               and child_ns.nspname = current_schema()
+               and parent.relname = 'run_logs'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let cutoff_day = cutoff.date_naive();
+        let mut dropped = 0;
+        for row in rows {
+            let name: String = row.get("relname");
+            let Some(day) = parse_run_logs_partition_day(&name) else {
+                continue;
+            };
+            let Some(end_day) = day.checked_add_days(Days::new(1)) else {
+                continue;
+            };
+            if end_day <= cutoff_day {
+                let sql = format!("drop table if exists {name}");
+                sqlx::query(&sql).execute(&self.pool).await?;
+                dropped += 1;
+            }
+        }
+        Ok(dropped)
+    }
+
     // ---- webhooks ----
 
     /// Returns the raw token (shown once, like an API key — only the hash
@@ -878,6 +934,15 @@ fn script_from_row(row: &sqlx::postgres::PgRow) -> Script {
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     }
+}
+
+fn run_logs_partition_name(day: NaiveDate) -> String {
+    format!("run_logs_p{}", day.format("%Y%m%d"))
+}
+
+fn parse_run_logs_partition_day(name: &str) -> Option<NaiveDate> {
+    let suffix = name.strip_prefix("run_logs_p")?;
+    NaiveDate::parse_from_str(suffix, "%Y%m%d").ok()
 }
 
 fn trigger_kind_str(k: TriggerKind) -> &'static str {
