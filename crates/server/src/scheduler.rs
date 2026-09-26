@@ -1,4 +1,4 @@
-//! Three independent loops, all coordinating purely through Postgres row
+//! Four independent loops, all coordinating purely through Postgres row
 //! locks (`FOR UPDATE SKIP LOCKED`, already in `storage.rs`) — no leader
 //! election, so this runs identically whether it's one node or twenty.
 //!
@@ -8,6 +8,8 @@
 //!   `Supervisor`, persisting logs and the final outcome.
 //! - **reaper**: requeues runs whose lease expired (their node died
 //!   mid-run) back to `pending`, or to `dead` past `max_attempts`.
+//! - **retention**: keeps today's/tomorrow's `run_logs` partitions ready
+//!   and drops whole UTC-day partitions once they age out of retention.
 //!
 //! Each is split into a `*_tick` function (one pass, directly testable
 //! against a real Postgres) and a `run_*_loop` wrapper (`main.rs`'s
@@ -34,6 +36,7 @@ pub struct SchedulerConfig {
     pub dispatcher_batch: i64,
     pub lease_seconds: i64,
     pub reaper_batch: i64,
+    pub run_log_retention_days: i64,
 }
 
 /// Persists log lines as the run streams them, rather than buffering
@@ -554,6 +557,37 @@ pub async fn run_reaper_loop(
         match store.count_pending_runs().await {
             Ok(n) => metrics::gauge!("pending_runs").set(n as f64),
             Err(e) => tracing::warn!(error = %e, "failed to read pending_runs count"),
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = shutdown.cancelled() => break,
+        }
+    }
+}
+
+#[tracing::instrument(skip_all)]
+pub async fn retention_tick(store: &PgStore, cfg: &SchedulerConfig) -> Result<usize, StoreError> {
+    let today = Utc::now().date_naive();
+    store.ensure_run_logs_partition(today).await?;
+    if let Some(tomorrow) = today.succ_opt() {
+        store.ensure_run_logs_partition(tomorrow).await?;
+    }
+
+    let cutoff = Utc::now() - chrono::Duration::days(cfg.run_log_retention_days);
+    store.drop_run_logs_partitions_before(cutoff).await
+}
+
+pub async fn run_retention_loop(
+    store: PgStore,
+    cfg: SchedulerConfig,
+    interval: Duration,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    while !shutdown.is_cancelled() {
+        match retention_tick(&store, &cfg).await {
+            Ok(n) if n > 0 => tracing::info!(partitions_dropped = n, "retention tick"),
+            Ok(_) => {}
+            Err(e) => tracing::error!(error = %e, "retention tick failed"),
         }
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}

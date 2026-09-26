@@ -53,6 +53,7 @@ fn cfg(node_id: &str) -> SchedulerConfig {
         dispatcher_batch: 100_000,
         lease_seconds: 30,
         reaper_batch: 100,
+        run_log_retention_days: 30,
     }
 }
 

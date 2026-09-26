@@ -305,9 +305,6 @@ the image these workflows now scan on every build.
 See `SECURITY.md` for the vulnerability reporting process.
 
 ## Known limitations (not fixed, flagged deliberately rather than silently)
-- **Log retention has no partitioning/cleanup job.** `run_logs` grows
-  unbounded; the architecture plan called for daily partitioning plus a
-  retention job, neither of which exists yet.
 - **Kubernetes coverage is smoke-level, not exhaustive.** CI now creates
   a real `kind` cluster, boots real in-cluster Postgres/NATS, installs
   the Helm chart, and exercises the documented bootstrap-tenant →

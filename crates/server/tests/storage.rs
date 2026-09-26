@@ -18,8 +18,9 @@
 //! parallel test threads, not a bug in `storage.rs` — confirmed by
 //! running the exact same assertions serially and watching them all pass.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Days, Utc};
 use coderunner_core::{MisfirePolicy, OverlapPolicy, RunLimits, RunStatus, TriggerKind};
+use coderunner_server::scheduler::{retention_tick, SchedulerConfig};
 use coderunner_server::storage::{PgStore, QuotaExceeded, TenantResourceQuotas};
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,6 +67,25 @@ async fn fresh_script(store: &PgStore, tenant_id: Uuid) -> (Uuid, Uuid) {
     (script_id, version_id)
 }
 
+fn run_logs_partition_name(day: chrono::NaiveDate) -> String {
+    format!("run_logs_p{}", day.format("%Y%m%d"))
+}
+
+async fn drop_run_logs_partition_if_exists(store: &PgStore, day: chrono::NaiveDate) {
+    let sql = format!("drop table if exists \"{}\"", run_logs_partition_name(day));
+    sqlx::query(&sql).execute(store.pool()).await.unwrap();
+}
+
+async fn run_logs_partition_exists(store: &PgStore, day: chrono::NaiveDate) -> bool {
+    let name = run_logs_partition_name(day);
+    let row: (Option<String>,) = sqlx::query_as("select to_regclass($1)::text")
+        .bind(name)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    row.0.is_some()
+}
+
 #[tokio::test]
 async fn script_and_version_round_trip() {
     let store = store().await;
@@ -102,6 +122,51 @@ async fn second_version_becomes_active() {
     assert_ne!(v1, v2);
     let script = store.get_script(script_id).await.unwrap();
     assert_eq!(script.active_version_id, Some(v2));
+}
+
+#[tokio::test]
+async fn retention_tick_keeps_current_partitions_ready_and_drops_expired_ones() {
+    let store = store().await;
+    let today = Utc::now().date_naive();
+    let tomorrow = today.checked_add_days(Days::new(1)).unwrap();
+    let old_day = today.checked_sub_days(Days::new(40)).unwrap();
+
+    drop_run_logs_partition_if_exists(&store, tomorrow).await;
+    drop_run_logs_partition_if_exists(&store, old_day).await;
+    store
+        .drop_run_logs_partitions_before(Utc::now() - chrono::Duration::days(30))
+        .await
+        .unwrap();
+    store.ensure_run_logs_partition(old_day).await.unwrap();
+
+    assert!(!run_logs_partition_exists(&store, tomorrow).await);
+    assert!(run_logs_partition_exists(&store, old_day).await);
+
+    let dropped = retention_tick(
+        &store,
+        &SchedulerConfig {
+            node_id: "node-a".to_string(),
+            materializer_batch: 100,
+            misfire_backfill_cap: 10,
+            dispatcher_batch: 100,
+            lease_seconds: 30,
+            reaper_batch: 100,
+            run_log_retention_days: 30,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(run_logs_partition_exists(&store, today).await);
+    assert!(
+        run_logs_partition_exists(&store, tomorrow).await,
+        "retention tick should recreate tomorrow's partition if it's missing"
+    );
+    assert!(
+        !run_logs_partition_exists(&store, old_day).await,
+        "retention tick should drop partitions older than the retention window"
+    );
+    assert_eq!(dropped, 1);
 }
 
 #[tokio::test]

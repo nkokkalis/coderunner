@@ -12,7 +12,8 @@ use coderunner_server::rate_limit::{
     RateLimiter, DEFAULT_API_RATE_LIMIT, DEFAULT_HTTP_FETCH_RATE_LIMIT, DEFAULT_WEBHOOK_RATE_LIMIT,
 };
 use coderunner_server::scheduler::{
-    run_dispatcher_loop, run_materializer_loop, run_reaper_loop, SchedulerConfig,
+    run_dispatcher_loop, run_materializer_loop, run_reaper_loop, run_retention_loop,
+    SchedulerConfig,
 };
 use coderunner_server::storage::PgStore;
 use coderunner_server::supervisor::{Supervisor, SupervisorConfig};
@@ -156,6 +157,7 @@ async fn serve() -> anyhow::Result<()> {
         dispatcher_batch: pool_size as i64,
         lease_seconds: env_parse("LEASE_SECONDS", 300i64),
         reaper_batch: 100,
+        run_log_retention_days: env_parse("RUN_LOG_RETENTION_DAYS", 30i64).max(1),
     };
 
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -178,6 +180,12 @@ async fn serve() -> anyhow::Result<()> {
         store.clone(),
         scheduler_config.clone(),
         Duration::from_secs(10),
+        shutdown.clone(),
+    ));
+    let retention = tokio::spawn(run_retention_loop(
+        store.clone(),
+        scheduler_config.clone(),
+        Duration::from_secs(3600),
         shutdown.clone(),
     ));
 
@@ -233,6 +241,7 @@ async fn serve() -> anyhow::Result<()> {
     shutdown.cancel();
     let _ = tokio::time::timeout(termination_grace, async {
         let _ = tokio::join!(materializer, dispatcher, reaper);
+        let _ = retention.await;
         if let Some(events) = events {
             let _ = events.await;
         }
