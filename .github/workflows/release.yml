@@ -29,7 +29,7 @@ jobs:
     outputs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # ghcr.io requires a lowercase path; github.repository preserves
       # whatever case the org/repo actually has, so it can't be used
