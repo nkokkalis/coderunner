@@ -38,7 +38,7 @@ jobs:
           --health-timeout 3s
           --health-retries 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The `services:` block can't override a container's command, and
       # JetStream needs `-js` on the NATS server's own command line — so
@@ -97,7 +97,7 @@ jobs:
   helm:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: azure/setup-helm@v5
       - run: helm lint deploy/helm/coderunner
       - run: helm template deploy/helm/coderunner > /dev/null
