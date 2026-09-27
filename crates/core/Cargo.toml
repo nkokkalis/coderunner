@@ -11,6 +11,6 @@ thiserror.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
-croner = "2"
+croner = "4"
 
 [dev-dependencies]
